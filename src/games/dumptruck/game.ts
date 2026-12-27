@@ -1,14 +1,15 @@
 import * as THREE from 'three';
+import { applyLook, tuneSun } from '../../platform/gfx';
 import { collide, obbVsCircle, type Collider } from '../forklift/collide';
 import { fmtTime } from '../forklift/hud';
 import { KEYMAP_SOLO, KeyboardControls, isTouchDevice, type ControlSource, type ControlState } from '../forklift/input';
-import { Particles } from '../forklift/particles';
 import type { MiniGame, MiniGameOptions, MiniGameResult } from '../../platform/minigame';
 import { DumpAudio } from './audio';
 import { DtHud, type DtHudData } from './hud';
 import { DumpTouchControls } from './input';
 import { CAP_T, LEVELS } from './levels';
 import { pickLine, RADIO } from './lines';
+import { Particles } from './particles';
 import { bedPeak, DumpTruck, TK } from './truck';
 import { World, type DCol } from './world';
 
@@ -68,6 +69,9 @@ export class DumpGame implements MiniGame {
   private overlay: HTMLDivElement;
   private cam = new THREE.PerspectiveCamera(65, 1, 0.3, 600);
   private sun: THREE.DirectionalLight;
+  private readonly sunOffset = new THREE.Vector3(-35, 58, 28);
+  private sky: THREE.Mesh;
+  private disposeLook: () => void;
   private resizeObs: ResizeObserver;
   private touch: DumpTouchControls | null = null;
   private colorCss: string;
@@ -122,10 +126,6 @@ export class DumpGame implements MiniGame {
     this.colorCss = cssColor(opts.color);
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
-    this.renderer.shadowMap.enabled = this.quality === 'high';
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.className = 'game-canvas';
 
@@ -134,19 +134,20 @@ export class DumpGame implements MiniGame {
     container.appendChild(this.overlay);
 
     const dusk = lv.look === 'dusk';
-    this.scene.background = new THREE.Color(dusk ? 0xe0a070 : 0x9ec9ff);
-    this.scene.fog = dusk ? new THREE.Fog(0xd8966a, 50, 230) : new THREE.Fog(0xc4d6e6, 90, 290);
-    this.scene.add(new THREE.HemisphereLight(dusk ? 0xffcfa0 : 0xdfefff, dusk ? 0x3b2a30 : 0x6b5a45, dusk ? 0.85 : 1.15));
-    this.sun = new THREE.DirectionalLight(dusk ? 0xffa860 : 0xfff1d6, dusk ? 1.6 : 2.1);
+    this.disposeLook = applyLook(this.renderer, this.scene, { mobile: this.quality === 'low', shadows: this.quality === 'high', exposure: dusk ? 1.05 : 1, envIntensity: dusk ? 0.35 : 0.5 });
+    this.scene.background = new THREE.Color(dusk ? 0xdfa274 : 0xc6d5de);
+    this.scene.fog = dusk ? new THREE.Fog(0xd29a74, 70, 330) : new THREE.Fog(0xc6d3da, 80, 390);
+    this.scene.add(new THREE.HemisphereLight(dusk ? 0xd8c0d8 : 0xd8ecff, dusk ? 0x5a3a2c : 0x7a6248, dusk ? 1.0 : 0.65));
+    this.sun = new THREE.DirectionalLight(dusk ? 0xffa860 : 0xfff0d8, dusk ? 2.7 : 2.6);
+    tuneSun(this.sun, 40);
     this.sun.castShadow = this.quality === 'high';
-    this.sun.shadow.mapSize.set(2048, 2048);
-    const sc = this.sun.shadow.camera;
-    sc.left = -45; sc.right = 45; sc.top = 45; sc.bottom = -45; sc.near = 1; sc.far = 180;
-    this.sun.shadow.bias = -0.0006;
     this.scene.add(this.sun, this.sun.target);
+    if (dusk) this.sunOffset.set(-55, 34, 30);
 
     this.world = new World(lv, this.quality);
     this.scene.add(this.world.group);
+    this.sky = this.world.sky(this.sunOffset);
+    this.scene.add(this.sky);
     this.target = lv.loads * CAP_T * lv.targetFrac;
 
     this.truck = new DumpTruck(opts.color, dusk);
@@ -999,7 +1000,7 @@ export class DumpGame implements MiniGame {
     T.sync(dt, T.steer);
     this.updateCamera(dt);
     // sun follows the truck (shadow window)
-    this.sun.position.set(T.x - 35, T.y + 60, T.z + 25);
+    this.sun.position.set(T.x + this.sunOffset.x, T.y + this.sunOffset.y, T.z + this.sunOffset.z);
     this.sun.target.position.set(T.x, T.y, T.z);
     this.renderer.setScissorTest(false);
     this.renderer.setViewport(0, 0, w, h);
@@ -1132,6 +1133,11 @@ export class DumpGame implements MiniGame {
     this.audio.dispose();
     this.world.dispose();
     this.truck.dispose();
+    this.particles.dispose();
+    this.sky.geometry.dispose();
+    (this.sky.material as THREE.Material).dispose();
+    this.sun.dispose();
+    this.disposeLook();
     this.renderer.dispose();
     this.renderer.domElement.remove();
     this.overlay.remove();
