@@ -7,7 +7,8 @@ import { PAudio } from './audio';
 import { KeyboardControls, TouchControls, type Controls, type Inp } from './input';
 import { LEVELS, MEDALS, mulberry, rollEnv, type LevelCfg, type ThrowEnv } from './levels';
 import { Flight, PLANES, hazardsAt, thermalW, type PlaneSpec } from './physics';
-import { SchoolWorld, buildPlane, type PlaneModel } from './scene';
+import { SchoolWorld, buildHand, buildPlane, type PlaneModel } from './scene';
+import { applyLook } from '../../platform/gfx';
 
 const STEP = 1 / 60;
 const ATTEMPTS = 3;
@@ -127,6 +128,7 @@ export class PlaneGame implements MiniGame {
   private models: PlaneModel[] = [];
   private aimArrow: THREE.ArrowHelper;
   private styleEl: HTMLStyleElement;
+  private disposeLook: () => void;
   private hud: HTMLDivElement;
   private hudEl: Record<string, HTMLElement> = {};
   private hudCache: Record<string, string> = {};
@@ -180,12 +182,12 @@ export class PlaneGame implements MiniGame {
     const mobile = isTouchDevice() || window.innerWidth < 800;
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
-    this.renderer.shadowMap.enabled = false; // blob shadow only (no real shadows, keeps phones smooth)
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.className = 'game-canvas';
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
 
+    // soft contact shadows only (no shadow maps, keeps phones smooth)
+    this.disposeLook = applyLook(this.renderer, this.scene, { mobile, shadows: false, envIntensity: this.cfg.stormy ? 0.3 : 0.45 });
     this.scene.background = new THREE.Color(this.cfg.sky);
     this.scene.fog = new THREE.Fog(this.cfg.fog, this.cfg.fogNear, this.cfg.fogFar);
     this.camera = new THREE.PerspectiveCamera(62, 16 / 9, 0.1, 900);
@@ -198,16 +200,7 @@ export class PlaneGame implements MiniGame {
       this.scene.add(m.root);
       this.models.push(m);
       // hand holding the plane
-      const skin = new THREE.MeshLambertMaterial({ color: 0xf1c7a0 });
-      const fist = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.1, 0.1), skin);
-      fist.position.set(0, -0.1, 0.02);
-      fist.name = 'hand';
-      m.root.add(fist);
-      const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.09, 0.7), new THREE.MeshLambertMaterial({ color: 0x9fc3e8 }));
-      sleeve.position.set(0.03, -0.2, 0.42);
-      sleeve.rotation.x = 0.35;
-      sleeve.name = 'hand';
-      m.root.add(sleeve);
+      m.root.add(...buildHand());
     }
     this.aimArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), HOLD.clone(), 5, 0xffeb3b, 0.5, 0.3);
     this.aimArrow.visible = false;
@@ -705,13 +698,16 @@ export class PlaneGame implements MiniGame {
   private syncModel(dt: number) {
     const m = this.model;
     const f = this.flight;
+    if (this.phase === 'wind' || this.phase === 'aim') this.world.setShadow(HOLD.x, HOLD.y, HOLD.z, true, this.phase === 'aim' ? -this.yaw : 0, this.planeSpan);
     if (this.phase === 'wind') {
       const tension = this.tension;
       m.root.position.set(HOLD.x, HOLD.y + (tension > 0.82 ? Math.sin(this.clock * 60) * 0.004 : 0), HOLD.z);
       m.root.rotation.set(0, 0, 0);
       const band = m.bandMesh;
-      band.scale.set(1 + tension * 1.4, 1 + tension * 1.4, 1);
-      (band.material as THREE.MeshLambertMaterial).color.setHex(tension > 0.85 ? 0xff5030 : 0xd8a23a);
+      band.visible = true;
+      m.setBand(tension);
+      band.scale.set(1 + tension * 0.5, 1 + tension * 0.5, 1);
+      (band.material as THREE.MeshStandardMaterial).color.setHex(tension > 0.85 ? 0xff5030 : 0xd8a23a);
     } else if (this.phase === 'aim') {
       m.root.position.copy(HOLD);
       m.root.rotation.set(this.pitch, -this.yaw, 0);
@@ -728,14 +724,25 @@ export class PlaneGame implements MiniGame {
         m.root.position.set(f.x, f.y, f.z);
         m.root.rotation.set(f.theta, -f.psi, -f.phi);
       }
+      // the band untwists as the propeller spends it
+      const left = f.n / this.spec.limit;
+      m.setBand(left);
+      m.bandMesh.scale.set(1 + left * 0.5, 1 + left * 0.5, 1);
       const spin = f.n > 0 ? 30 : 0;
       m.prop.rotation.z += spin * dt * this.timeScale * 1.0;
-      this.world.setShadow(m.root.position.x, m.root.position.y, m.root.position.z, true);
-      if (this.phase === 'fly' && Math.random() < 0.4) this.parts.spawn(f.x, f.y, f.z, (Math.random() - 0.5) * 0.4, 0.1, (Math.random() - 0.5) * 0.4, 0xffffff, 0.5, 0.05, 0);
+      this.world.setShadow(m.root.position.x, m.root.position.y, m.root.position.z, true, -f.psi, this.planeSpan);
+      if (this.phase === 'fly' && Math.random() < 0.4) this.parts.spawn(f.x, f.y, f.z, (Math.random() - 0.5) * 0.4, 0.1, (Math.random() - 0.5) * 0.4, 0xffffff, 0.35, 0.022, 0);
     } else if (this.phase === 'snap') {
+      m.bandMesh.visible = false;
+      this.world.setShadow(0, 0, 0, false);
       m.root.position.set(HOLD.x, HOLD.y - Math.min(1.4, this.phaseT * 2), HOLD.z);
       m.root.rotation.set(this.phaseT, 0, this.phaseT * 2);
     }
+  }
+
+  /** wingspan relative to the standard kit, for the shadow */
+  private get planeSpan() {
+    return this.spec.id === 'gull' ? 1.2 : this.spec.id === 'bolt' ? 0.86 : 1;
   }
 
   private updateCamera(dt: number) {
@@ -912,6 +919,7 @@ export class PlaneGame implements MiniGame {
       if (Array.isArray(mat)) mat.forEach(kill);
       else if (mat) kill(mat);
     });
+    this.disposeLook();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
