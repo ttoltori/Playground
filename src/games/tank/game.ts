@@ -2,13 +2,14 @@ import * as THREE from 'three';
 import type { MiniGame, MiniGameOptions } from '../../platform/minigame';
 import { escapeHtml, fmtTime } from '../forklift/hud';
 import { isTouchDevice } from '../forklift/input';
-import { Particles } from '../forklift/particles';
+import { Particles } from './fx';
+import { applyLook, tuneSun } from '../../platform/gfx';
 import { mulberry32 } from '../forklift/rng';
 import { TankAudio } from './audio';
 import { KeyboardControls, TouchControls, type Ctl, type ControlSource } from './input';
 import { buildLevel, circleVsObs, pointInObs, type EnemyKind, type Level, type Obs } from './level';
 import {
-  buildCat, buildFloor, buildMarble, buildPickup, buildProp, buildRoom, buildTank, resetMats, type CatModel, type TankModel,
+  buildCat, buildFloor, buildMarble, buildPickup, buildProp, buildRoom, buildTank, buildWire, resetMats, type CatModel, type TankModel,
 } from './models';
 
 export const STEP = 1 / 60;
@@ -168,7 +169,10 @@ export class TankGame implements MiniGame {
   private resizeObs: ResizeObserver;
   private shells: Shell[] = [];
   private shellPool: THREE.Mesh[] = [];
-  private wire: THREE.Line;
+  private wire: ReturnType<typeof buildWire>;
+  private wireA = new THREE.Vector3();
+  private wireB = new THREE.Vector3();
+  private disposeLook: () => void;
   private trail: [number, number][] = [];
   private audio = new TankAudio();
   private touch = false;
@@ -226,7 +230,6 @@ export class TankGame implements MiniGame {
   endCalled = false;
 
   constructor(private container: HTMLElement, private opts: MiniGameOptions) {
-    resetMats();
     this.level = buildLevel(opts.level);
     const cfg = this.level.cfg;
     this.rng = mulberry32(cfg.seed * 7 + 1);
@@ -235,25 +238,24 @@ export class TankGame implements MiniGame {
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
     const shadows = !isTouchDevice();
-    this.renderer.shadowMap.enabled = shadows;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
     this.renderer.domElement.className = 'game-canvas';
     container.appendChild(this.renderer.domElement);
 
-    this.scene.background = new THREE.Color(cfg.dim ? 0x3a3040 : 0xf4ecd8);
+    this.disposeLook = applyLook(this.renderer, this.scene, { mobile, shadows, mood: 'indoor', exposure: cfg.dim ? 1 : 0.9, envIntensity: cfg.dim ? 0.22 : 0.42 });
+    resetMats(mobile, shadows);
+    this.scene.background = new THREE.Color(cfg.dim ? 0x3a2a26 : 0xcdbd9a);
     this.camera = new THREE.PerspectiveCamera(62, 16 / 9, 0.1, 220);
 
-    // lights
-    this.scene.add(new THREE.HemisphereLight(cfg.dim ? 0x8a7a9a : 0xfff3dc, cfg.dim ? 0x3a2a20 : 0x9a7a50, cfg.dim ? 0.9 : 1.25));
-    this.sun = new THREE.DirectionalLight(cfg.dim ? 0xaaa0d0 : 0xfff0d0, cfg.dim ? 0.5 : 1.7);
+    // lights: warm low sun from the window + soft room bounce (evening on the last level)
+    this.scene.add(new THREE.HemisphereLight(cfg.dim ? 0x8a80a8 : 0xfff0da, cfg.dim ? 0x3a2418 : 0x8a6236, cfg.dim ? 0.55 : 0.6));
+    this.sun = new THREE.DirectionalLight(cfg.dim ? 0x9aa0e0 : 0xffd9a4, cfg.dim ? 0.75 : 2.2);
     this.sun.position.set(cfg.hx * 0.35 + 14, 34, -cfg.hz + 14);
-    this.sun.castShadow = shadows;
     if (shadows) {
-      this.sun.shadow.mapSize.set(1024, 1024);
-      const sc = this.sun.shadow.camera;
-      sc.left = -34; sc.right = 34; sc.top = 34; sc.bottom = -34; sc.near = 1; sc.far = 120;
+      tuneSun(this.sun, 28, mobile ? 1024 : 2048);
+      this.sun.shadow.camera.far = 90;
+      this.sun.shadow.camera.updateProjectionMatrix();
+      this.sun.shadow.normalBias = 0.05;
     }
     this.scene.add(this.sun, this.sun.target);
 
@@ -262,10 +264,10 @@ export class TankGame implements MiniGame {
     this.scene.add(buildFloor(this.level));
     for (const o of this.level.obstacles) {
       const m = buildProp(o);
-      m.traverse((c) => { if ((c as THREE.Mesh).isMesh) (c as THREE.Mesh).castShadow = shadows; });
+      m.traverse((c) => { if ((c as THREE.Mesh).isMesh && c.name !== 'blob') (c as THREE.Mesh).castShadow = shadows; });
       this.scene.add(m);
       if (o.type === 'lamp') {
-        const pl = new THREE.PointLight(0xffc27a, 1100, 70, 1.6);
+        const pl = new THREE.PointLight(0xffb866, 520, 70, 1.6);
         pl.position.set(o.x, 12.8, o.z);
         this.scene.add(pl);
       }
@@ -278,11 +280,8 @@ export class TankGame implements MiniGame {
       this.shellPool.push(m);
     }
     // wire (유선 리모컨)
-    const wg = new THREE.BufferGeometry();
-    wg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(40 * 3), 3));
-    this.wire = new THREE.Line(wg, new THREE.LineBasicMaterial({ color: 0x111111 }));
-    this.wire.frustumCulled = false;
-    this.scene.add(this.wire);
+    this.wire = buildWire(40);
+    this.scene.add(this.wire.mesh);
 
     // actors
     this.player = this.spawnTank('player', cfg.start.x, cfg.start.z, cfg.start.yaw, 0);
@@ -355,7 +354,7 @@ export class TankGame implements MiniGame {
     const model = buildTank(hull, accent, scale, { boss, player: kind === 'player' });
     this.scene.add(model.root);
     const shadows = this.renderer.shadowMap.enabled;
-    model.root.traverse((c) => { if ((c as THREE.Mesh).isMesh) (c as THREE.Mesh).castShadow = shadows; });
+    model.root.traverse((c) => { if ((c as THREE.Mesh).isMesh && c !== model.blob && !c.userData.noCast) (c as THREE.Mesh).castShadow = shadows; });
     const base = {
       player: { hp: 100, v: 5.4, rate: TUR_RATE, rl: 2.4, dmg: 24 },
       tiger: { hp: 72, v: 3.7, rate: 1.0, rl: 4.2, dmg: 14 },
@@ -1712,15 +1711,15 @@ export class TankGame implements MiniGame {
         tipRoll = t.tipSide * 1.55 * a;
       }
       m.root.rotation.set(t.pitch, -t.yaw, t.roll + tipRoll, 'YXZ');
+      m.blob.visible = t.alive && t.tipT <= 0;
       if (t.alive) {
         m.turret.rotation.y = -(t.ty - t.yaw);
         m.barrel.position.z = -0.55 + t.recoil * 0.35;
-        const sp = (t.vl + t.vr) / 2;
         for (let s = 0; s < 2; s++) {
           const v = s === 0 ? t.vl : t.vr;
           for (const w of m.wheels[s]) w.rotation.x -= (v * dtv) / (0.26 * t.scale);
+          m.rollTrack(s, (v * dtv) / t.scale);
         }
-        void sp;
         for (const mt of m.tintable) mt.emissive.setScalar(t.hitFlash > 0 ? 0.5 : 0);
       }
     }
@@ -1748,21 +1747,25 @@ export class TankGame implements MiniGame {
       m.paw.rotation.y = phase < 2.5 ? -1.0 : phase < 3.0 ? -1.0 + ((phase - 2.5) / 0.5) * 2.0 : 1.0;
       m.root.scale.y = c.awake ? 1.08 : 0.92 + Math.sin(this.t * 1.6) * 0.02;
     }
-    // wire
-    const pos = (this.wire.geometry.getAttribute('position') as THREE.BufferAttribute);
+    // wire: from the battery box, trailing along the floor behind the tank
     const p = this.player;
     const n = Math.min(this.trail.length, 38);
-    const px = p.x - Math.sin(p.yaw) * 1.6;
-    const pz = p.z + Math.cos(p.yaw) * 1.6;
+    const px = p.x - Math.sin(p.yaw) * 1.85 - Math.cos(p.yaw) * 0.55;
+    const pz = p.z + Math.cos(p.yaw) * 1.85 - Math.sin(p.yaw) * 0.55;
+    const A = this.wireA, B = this.wireB;
+    A.set(p.x - Math.sin(p.yaw) * 1.3 - Math.cos(p.yaw) * 0.24, p.y + 0.98, p.z + Math.cos(p.yaw) * 1.3 - Math.sin(p.yaw) * 0.24);
+    B.set(px, this.level.terrain.h(px, pz) + 0.45, pz);
     let i = 0;
-    pos.setXYZ(i++, px, this.level.terrain.h(px, pz) + 0.55, pz);
+    this.wire.set(i++, A, B);
     for (let k = n - 1; k >= 0; k--) {
       const [x, z] = this.trail[k];
-      pos.setXYZ(i++, x, this.level.terrain.h(x, z) + 0.06, z);
+      A.copy(B);
+      B.set(x, this.level.terrain.h(x, z) + 0.06, z);
+      this.wire.set(i++, A, B);
     }
-    pos.needsUpdate = true;
-    this.wire.geometry.setDrawRange(0, i);
-    this.wire.visible = this.camMode === 0 && p.alive;
+    this.wire.mesh.count = i;
+    this.wire.mesh.instanceMatrix.needsUpdate = true;
+    this.wire.mesh.visible = this.camMode === 0 && p.alive;
     this.player.model.root.visible = this.camMode === 0 || !p.alive;
     this.sun.position.set(p.x + this.level.cfg.hx * 0.2 + 14, 34, p.z - 18);
     this.sun.target.position.set(p.x, 0, p.z);
@@ -1815,6 +1818,7 @@ export class TankGame implements MiniGame {
       else if (mat) disposeMat(mat);
     });
     resetMats();
+    this.disposeLook();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
