@@ -293,7 +293,7 @@ export function pbr(surface: SurfaceName, color: THREE.ColorRepresentation = 0xf
     color, map, normalMap, roughnessMap: ormMap, metalnessMap: ormMap,
     roughness: o.roughness ?? 1, metalness: o.metalness ?? 1,
     envMapIntensity: o.envMapIntensity ?? 1,
-    transparent: o.transparent, opacity: o.opacity ?? 1, side: o.side ?? THREE.FrontSide,
+    transparent: !!o.transparent, opacity: o.opacity ?? 1, side: o.side ?? THREE.FrontSide,
   });
   if (surface === 'paint' || surface === 'plastic' || surface === 'fabric' || surface === 'lino' || surface === 'rubber' || surface === 'corrugated') {
     // dielectrics: the ORM blue channel is 0 so metalness stays 0 unless the caller forces a value

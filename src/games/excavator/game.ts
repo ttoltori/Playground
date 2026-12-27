@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import type { MiniGame, MiniGameOptions } from '../../platform/minigame';
 import { escapeHtml, fmtTime } from '../forklift/hud';
 import { isTouchDevice } from '../forklift/input';
-import { Particles } from '../forklift/particles';
+import { applyLook, contactShadow } from '../../platform/gfx';
+import { Debris } from './particles';
 import { XAudio } from './audio';
 import { emptyCtl, KeyboardControls, TouchControls, type Ctl, type ControlSource } from './input';
 import { LEVELS, type Box3 } from './levels';
@@ -82,7 +83,7 @@ export class ExcavatorGame implements MiniGame {
   trucks: Truck[] = [];
   ti = 0; // current truck index
   nextTruckAt = -1;
-  parts: Particles;
+  parts: Debris;
   src: ControlSource;
   private touch: TouchControls | null = null;
   private styleEl: HTMLStyleElement;
@@ -135,6 +136,7 @@ export class ExcavatorGame implements MiniGame {
   private shake = 0;
   private lastHit = false;
   private tmpBoxes: Box3[] = [];
+  private disposeLook: () => void;
 
   constructor(private container: HTMLElement, private opts: MiniGameOptions) {
     this.cfg = LEVELS[clamp(opts.level, 1, LEVELS.length) - 1];
@@ -143,9 +145,11 @@ export class ExcavatorGame implements MiniGame {
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
     const shadows = !isTouchDevice();
-    this.renderer.shadowMap.enabled = shadows;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    // must run before any material is created (texture size / filtering depend on it)
+    this.disposeLook = applyLook(this.renderer, this.scene, {
+      mobile, shadows, mood: cfg.night ? 'night' : 'outdoor',
+      exposure: cfg.night ? 1.15 : 1, envIntensity: cfg.night ? 0.22 : 0.5,
+    });
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.className = 'game-canvas';
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
@@ -158,12 +162,22 @@ export class ExcavatorGame implements MiniGame {
     this.scene.add(this.site.group);
     this.mach = buildExcavator(opts.color, cfg.night);
     this.mach.root.traverse((o) => {
-      if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).castShadow = shadows;
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        const skip = o.userData.noShadow || (mesh.material as THREE.Material).transparent;
+        mesh.castShadow = shadows && !skip;
+        mesh.receiveShadow = shadows;
+      }
     });
+    if (!shadows) {
+      const blob = contactShadow(4.8, 6.2, 0.55);
+      blob.position.y = 0.02;
+      this.mach.root.add(blob);
+    }
     this.scene.add(this.mach.root);
-    this.parts = new Particles(this.scene, mobile ? 140 : 260);
+    this.parts = new Debris(this.scene, mobile ? 140 : 260);
 
-    const t0 = buildTruck(cfg.trucks[0], shadows);
+    const t0 = buildTruck(cfg.trucks[0], shadows, cfg.night);
     this.trucks.push(t0);
     this.scene.add(t0.group);
     this.quota = cfg.trucks.reduce((a, t) => a + t.cap, 0);
@@ -709,10 +723,11 @@ export class ExcavatorGame implements MiniGame {
       this.ti++;
       this.nextTruckAt = -1;
       const cfg = this.cfg.trucks[this.ti];
-      const nt = buildTruck(cfg, !isTouchDevice());
+      const nt = buildTruck(cfg, !isTouchDevice(), this.cfg.night);
       nt.state = 'arriving';
       nt.x = cfg.x - Math.sin(cfg.yaw) * 46;
       nt.z = cfg.z - Math.cos(cfg.yaw) * 46;
+      nt.group.position.set(nt.x, 0, nt.z);
       this.trucks.push(nt);
       this.scene.add(nt.group);
       this.audio.horn();
@@ -796,22 +811,31 @@ export class ExcavatorGame implements MiniGame {
     M.boomG.rotation.x = -m.j.boom;
     M.stickG.rotation.x = m.j.phi;
     M.bucketG.rotation.x = m.j.curl;
-    M.bucketDirt.scale.y = Math.max(0.001, this.fill * 0.7);
+    M.rig();
+    M.bucketDirt.scale.y = Math.max(0.001, this.fill * 0.75);
     M.bucketDirt.visible = this.fill > 0.02;
     M.beacon.visible = Math.floor(this.t * 3) % 2 === 0;
-    M.treadL.offset.y -= (m.vl * STEP) / 0.575;
-    M.treadR.offset.y -= (m.vr * STEP) / 0.575;
+    M.roll(m.vl * STEP, m.vr * STEP);
+    // keep the shadow camera centred on the machine (snapped so edges don't crawl)
+    const sun = this.site.sun;
+    sun.target.position.set(Math.round(m.x), 0, Math.round(m.z));
+    sun.position.copy(sun.target.position).add(this.site.sunOffset);
     for (const p of this.site.piles) {
       p.mesh.visible = p.v >= 0.04;
       const sx = this.pileSX(p);
       p.mesh.scale.set(sx, this.pileSY(p), sx);
     }
     for (const t of this.trucks) {
+      // roll the wheels by the distance driven since the last sync
+      const dist = (t.x - t.group.position.x) * Math.sin(t.yaw) + (t.z - t.group.position.z) * Math.cos(t.yaw);
+      if (dist !== 0) for (const a of t.axles) a.rotation.x += dist / 0.55;
       t.group.position.set(t.x, 0, t.z);
       t.dirt.scale.y = Math.max(0.001, 1.35 * (t.loaded / t.cap));
       t.dirt.visible = t.loaded > 0.02;
     }
     for (const w of this.site.workers) {
+      const walking = w.stun <= 0 && w.wait <= 0;
+      w.legs.forEach((l, i) => (l.rotation.x = walking ? Math.sin(this.t * w.speed * 5 + i * Math.PI) * 0.5 : 0));
       w.mesh.position.set(w.x, 0, w.z);
       w.mesh.position.y = Math.abs(w.mesh.rotation.z) > 0.2 ? 0.3 : 0;
     }
@@ -1076,6 +1100,7 @@ export class ExcavatorGame implements MiniGame {
       if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
       else mat?.dispose();
     });
+    this.disposeLook();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
