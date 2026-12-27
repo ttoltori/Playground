@@ -1,9 +1,11 @@
 import * as THREE from 'three';
+import { applyLook, contactShadow } from '../../platform/gfx';
 import type { MiniGame, MiniGameOptions } from '../../platform/minigame';
 import { escapeHtml, fmtTime } from '../forklift/hud';
 import { isTouchDevice } from '../forklift/input';
 import { Particles } from '../forklift/particles';
 import { MAudio } from './audio';
+import { disposeShared } from './kit';
 import { ATTEMPTS, LEVEL_INFO } from './levels';
 import { DEFAULT_SETUP, SLOTS, setupLabel, stats, type Setup, type SlotKey } from './parts';
 import { buildCar, buildTrackMesh, buildWorld, type CarRig, type World } from './scene';
@@ -151,6 +153,8 @@ export class MiniCarGame implements MiniGame {
   private rivalTrace: number[] = [];
   private rivalRes: RaceResult;
   private resizeObs: ResizeObserver;
+  private readonly disposeLook: () => void;
+  private readonly mobile: boolean;
   private raf = 0;
   private lastFrame = 0;
   private acc = 0;
@@ -181,12 +185,20 @@ export class MiniCarGame implements MiniGame {
     this.renderer.domElement.className = 'game-canvas';
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
     this.camera = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 500);
+    this.mobile = !shadows;
+    // before any material is built: sets texture resolution / anisotropy for this device
+    this.disposeLook = applyLook(this.renderer, this.scene, {
+      mobile,
+      shadows,
+      mood: opts.level >= LEVEL_INFO.length ? 'indoor' : 'outdoor',
+      envIntensity: 0.55,
+    });
 
     this.track = getTrack(this.level);
     this.world = buildWorld(this.track, shadows);
     this.scene.add(this.world.group, buildTrackMesh(this.track, shadows));
     this.scene.background = new THREE.Color(this.world.sky);
-    this.scene.fog = new THREE.Fog(this.world.fog, 70, 240);
+    this.scene.fog = new THREE.Fog(this.world.fog, 90, 300);
     this.parts = new Particles(this.scene, mobile ? 90 : 180);
 
     // rival ghost (fixed decent setup, deterministic)
@@ -389,6 +401,12 @@ export class MiniCarGame implements MiniGame {
       this.disposeObj(this.carRig.group);
     }
     this.carRig = buildCar(this.opts.color, this.setup);
+    if (this.mobile) {
+      // no shadow maps on touch devices: ground the car with a soft blob
+      const blob = contactShadow(1.5, 0.95, 0.4);
+      blob.position.y = 0.02;
+      this.carRig.group.add(blob);
+    }
     this.scene.add(this.carRig.group);
     this.ghostRig!.group.visible = true;
     this.phase = 'countdown';
@@ -892,10 +910,14 @@ export class MiniCarGame implements MiniGame {
   private disposeObj(o: THREE.Object3D) {
     o.traverse((c) => {
       const m = c as THREE.Mesh;
-      if (m.geometry) m.geometry.dispose();
+      // cached car / world resources are released once, in dispose()
+      if (m.geometry && !m.geometry.userData.shared) m.geometry.dispose();
       const mat = m.material as THREE.Material | THREE.Material[] | undefined;
-      if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-      else mat?.dispose();
+      for (const x of Array.isArray(mat) ? mat : mat ? [mat] : []) {
+        if (x.userData.shared) continue;
+        (x as THREE.SpriteMaterial).map?.dispose();
+        x.dispose();
+      }
     });
   }
 
@@ -908,6 +930,8 @@ export class MiniCarGame implements MiniGame {
     this.ui.remove();
     this.styleEl.remove();
     this.disposeObj(this.scene);
+    disposeShared();
+    this.disposeLook();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
