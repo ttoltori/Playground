@@ -1,8 +1,23 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Water } from './level';
+import { bubbleDisc, radialTex } from './tex';
 
 type Shape = 'disc' | 'ring' | 'ball' | 'bit';
-const BG = new THREE.Color(0x6aa9b4);
+
+/** MeshBasicMaterial with a per-instance opacity */
+function fading(mat: THREE.MeshBasicMaterial) {
+  mat.onBeforeCompile = (s) => {
+    s.vertexShader = s.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float iAlpha;\nvarying float vAlpha;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvAlpha = iAlpha;');
+    s.fragmentShader = s.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vAlpha;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.a *= vAlpha;');
+  };
+  mat.customProgramCacheKey = () => 'ship-fading';
+  return mat;
+}
 
 /** one InstancedMesh with simple particle bookkeeping (cheap on phones: 4 draw calls for all effects) */
 class Pool {
@@ -21,10 +36,14 @@ class Pool {
   private s = new THREE.Vector3();
   private c = new THREE.Color();
   private zero = new THREE.Matrix4().makeScale(0, 0, 0);
+  private alpha: THREE.InstancedBufferAttribute;
 
-  constructor(scene: THREE.Scene, public shape: Shape, n: number, geo: THREE.BufferGeometry, opacity: number) {
+  constructor(scene: THREE.Scene, public shape: Shape, n: number, geo: THREE.BufferGeometry, opacity: number, map: THREE.Texture | null = null) {
     this.n = n;
-    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: opacity < 1, opacity, depthWrite: false, side: THREE.DoubleSide });
+    const mat = fading(new THREE.MeshBasicMaterial({ color: 0xffffff, map, transparent: true, opacity, depthWrite: shape === 'bit', side: THREE.DoubleSide }));
+    this.alpha = new THREE.InstancedBufferAttribute(new Float32Array(n).fill(1), 1);
+    this.alpha.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('iAlpha', this.alpha);
     this.mesh = new THREE.InstancedMesh(geo, mat, n);
     this.mesh.frustumCulled = false;
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -98,16 +117,29 @@ class Pool {
       this.s.set(size, size, size);
       this.m.compose(this.p, this.q, this.s);
       this.mesh.setMatrixAt(i, this.m);
-      // fade toward water colour (cheap alpha substitute)
-      this.c.copy(this.col[i]).lerp(BG, flat ? 1 - Math.min(1, k * 1.4) : (1 - k) * 0.35);
-      this.mesh.setColorAt(i, this.c);
+      let a = flat ? Math.min(1, k * 1.4) * Math.min(1, (1 - k) * 8 + 0.3) : Math.min(1, k * 2.5);
+      // smoke (rising, no gravity, growing) is thin and translucent
+      if (this.shape === 'ball' && this.grow[i] > 0) a *= 0.55;
+      this.alpha.array[i] = a;
+      this.mesh.setColorAt(i, this.col[i]);
     }
   }
 
   flush() {
     this.mesh.instanceMatrix.needsUpdate = true;
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    this.alpha.needsUpdate = true;
   }
+}
+
+/** three crossed quads */
+function puff() {
+  const a = new THREE.PlaneGeometry(1.1, 1.1);
+  const b = a.clone().rotateY(Math.PI / 2);
+  const c = a.clone().rotateX(Math.PI / 2);
+  const g = mergeGeometries([a, b, c]);
+  a.dispose(); b.dispose(); c.dispose();
+  return g;
 }
 
 export class Fx {
@@ -118,11 +150,16 @@ export class Fx {
 
   constructor(scene: THREE.Scene, mobile: boolean) {
     const k = mobile ? 0.6 : 1;
-    this.disc = new Pool(scene, 'disc', Math.floor(260 * k), new THREE.CircleGeometry(0.5, 10), 0.55);
-    this.ring = new Pool(scene, 'ring', Math.floor(90 * k), new THREE.RingGeometry(0.38, 0.5, 18), 0.8);
-    this.ball = new Pool(scene, 'ball', Math.floor(260 * k), new THREE.SphereGeometry(0.5, 5, 4), 0.85);
-    this.bit = new Pool(scene, 'bit', Math.floor(90 * k), new THREE.BoxGeometry(1, 0.6, 1), 1);
+    const soft = radialTex([[0, 'rgba(255,255,255,1)'], [0.55, 'rgba(255,255,255,0.75)'], [1, 'rgba(255,255,255,0)']], 64);
+    this.disc = new Pool(scene, 'disc', Math.floor(260 * k), new THREE.CircleGeometry(0.55, 14), 0.34, bubbleDisc(128, 90));
+    this.ring = new Pool(scene, 'ring', Math.floor(90 * k), new THREE.RingGeometry(0.43, 0.5, 32), 0.35);
+    // soft round puffs: a camera-independent cross of two quads reads as a fuzzy drop from any angle
+    this.ball = new Pool(scene, 'ball', Math.floor(260 * k), puff(), 0.8, soft);
+    this.bit = new Pool(scene, 'bit', Math.floor(90 * k), new THREE.BoxGeometry(1, 0.35, 0.7), 1);
   }
+
+  /** optional hook so the water shader can draw the same impacts */
+  onRipple: ((x: number, z: number, strength: number) => void) | null = null;
 
   /** wake / foam patch on the surface */
   foam(x: number, z: number, size: number, life: number, color = 0xffffff, vx = 0, vz = 0) {
@@ -130,6 +167,7 @@ export class Fx {
   }
   ripple(x: number, z: number, size: number, grow: number, life: number, color = 0xffffff) {
     this.ring.spawn(x, 0, z, 0, 0, 0, size, life, color, grow);
+    this.onRipple?.(x, z, 0.08 + grow * 0.085);
   }
   drop(x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, life: number, color = 0xdff6ff) {
     this.ball.spawn(x, y, z, vx, vy, vz, size, life, color, 0, 16);

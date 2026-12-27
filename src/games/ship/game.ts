@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyLook } from '../../platform/gfx';
 import type { MiniGame, MiniGameOptions } from '../../platform/minigame';
 import { escapeHtml, fmtTime } from '../forklift/hud';
 import { isTouchDevice } from '../forklift/input';
@@ -10,6 +11,7 @@ import { BRONZE, buildLevel, Water, type EnemySpawn, type LevelCfg, type PourEve
 import {
   lampName, buildDuck, buildFoamPatch, buildPickup, buildRoom, buildShip, buildSoap, buildTorpedo, buildTowel, type Room, type ShipModel,
 } from './models';
+import { canvasTex } from './tex';
 
 export const STEP = 1 / 60;
 const G = 14; // shell gravity
@@ -46,6 +48,31 @@ const RADIO = {
   dad: ['📢 아빠: 등 밀어라~', '📢 아빠: 아들, 거기 등 좀 밀어봐라~'],
   plug: ['📢 아빠: 다 놀았으면 물 빼라~!', '📢 아빠: 마개 뽑는다~?'],
 };
+/** crown-shaped water column thrown up by a shell */
+function splashColumn(low: boolean) {
+  const prof = [[0.44, 0], [0.24, 0.12], [0.17, 0.35], [0.2, 0.6], [0.13, 0.82], [0.16, 0.92], [0.02, 1]];
+  const g = new THREE.LatheGeometry(prof.map(([r, y]) => new THREE.Vector2(r, y)), low ? 10 : 18);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const a = Math.atan2(p.getZ(i), p.getX(i));
+    const k = 1 + Math.sin(a * 5 + p.getY(i) * 9) * 0.22 + Math.sin(a * 9 - p.getY(i) * 17) * 0.12;
+    p.setX(i, p.getX(i) * k);
+    p.setZ(i, p.getZ(i) * k);
+  }
+  return g;
+}
+function splashTexture() {
+  return canvasTex(128, 128, (g) => {
+    // ragged spray: opaque at the base, breaking into droplets at the top
+    for (let i = 0; i < 2400; i++) {
+      const v = Math.random() ** 1.4;
+      g.fillStyle = `rgba(255,255,255,${(1 - v * 0.55) * (0.3 + Math.random() * 0.7)})`;
+      g.beginPath();
+      g.ellipse(Math.random() * 128, 128 - v * 128, 1.2 + Math.random() * 3.5, 2 + Math.random() * 11 * (1 - v), 0, 0, 7);
+      g.fill();
+    }
+  });
+}
 const pick = <T,>(a: T[], r: () => number) => a[Math.floor(r() * a.length)];
 
 interface Spec {
@@ -143,6 +170,8 @@ export class ShipGame implements MiniGame {
   private room: Room;
   private fx: Fx;
   private styleEl: HTMLStyleElement;
+  private disposeLook: () => void;
+  private low = false;
   private hud: HTMLDivElement;
   private hudEl: Record<string, HTMLElement> = {};
   private mini: HTMLCanvasElement;
@@ -225,22 +254,29 @@ export class ShipGame implements MiniGame {
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
     this.renderer.shadowMap.enabled = false; // water-level scene: no shadow maps (also keeps phones fast)
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.low = mobile;
+    this.disposeLook = applyLook(this.renderer, this.scene, { mobile, mood: 'indoor', exposure: cfg.dim ? 1.1 : 0.85, envIntensity: cfg.dim ? 0.3 : 0.5 });
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
     this.renderer.domElement.className = 'game-canvas';
     container.appendChild(this.renderer.domElement);
 
-    this.scene.background = new THREE.Color(cfg.dim ? 0x2a2630 : 0xcfe7ea);
-    this.scene.fog = new THREE.Fog(cfg.dim ? 0x2a2630 : 0xcfe7ea, 70, 190);
+    // warm steamy haze
+    const haze = cfg.dim ? 0x3a2c2e : 0xd9dfd8;
+    this.scene.background = new THREE.Color(haze);
+    this.scene.fog = new THREE.Fog(haze, 45, 190);
     this.camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 260);
-    this.scene.add(new THREE.HemisphereLight(cfg.dim ? 0xb09a8a : 0xfff6e0, cfg.dim ? 0x2a2a3a : 0x7aa0a8, cfg.dim ? 1.0 : 1.5));
-    const sun = new THREE.DirectionalLight(cfg.dim ? 0xffa860 : 0xfff3d0, cfg.dim ? 1.0 : 1.7);
+    this.scene.add(new THREE.HemisphereLight(cfg.dim ? 0xb89078 : 0xfff2d8, cfg.dim ? 0x26303e : 0x6f8e92, cfg.dim ? 0.75 : 0.8));
+    const sun = new THREE.DirectionalLight(cfg.dim ? 0xffa45a : 0xffedc8, cfg.dim ? 1.5 : 1.8);
     sun.position.set(18, 40, -12);
     this.scene.add(sun);
+    const fill = new THREE.DirectionalLight(cfg.dim ? 0x6080b0 : 0xcfe4ff, 0.45);
+    fill.position.set(-22, 16, 20);
+    this.scene.add(fill);
 
-    this.room = buildRoom(cfg);
+    this.room = buildRoom(cfg, mobile);
     this.scene.add(this.room.group);
     this.fx = new Fx(this.scene, mobile);
+    this.fx.onRipple = (x, z, strength) => this.room.water.ripple(x, z, strength);
 
     // towels (reef zones)
     for (const w of cfg.towels) {
@@ -268,15 +304,15 @@ export class ShipGame implements MiniGame {
       this.pickups.push({ kind: p.kind, x: p.x, z: p.z, got: false, mesh, ph: this.rng() * 6 });
     }
     this.torpTemplate = [buildTorpedo(false), buildTorpedo(true)];
+    const shellGeo = new THREE.SphereGeometry(0.12, 10, 8);
     for (let i = 0; i < 40; i++) {
-      const m = new THREE.Mesh(new THREE.SphereGeometry(0.13, 6, 5), new THREE.MeshBasicMaterial({ color: 0xffe9a0 }));
+      const m = new THREE.Mesh(shellGeo, new THREE.MeshBasicMaterial({ color: 0xffe9a0 }));
       m.visible = false;
       this.scene.add(m);
       this.shellPool.push(m);
     }
-    const colMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7, depthWrite: false });
-    const colGeo = new THREE.ConeGeometry(0.28, 1, 8);
-    colGeo.translate(0, 0.5, 0);
+    const colMat = new THREE.MeshBasicMaterial({ map: splashTexture(), color: 0xffffff, transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide });
+    const colGeo = splashColumn(mobile);
     for (let i = 0; i < 14; i++) {
       const m = new THREE.Mesh(colGeo, colMat.clone());
       m.visible = false;
@@ -341,9 +377,9 @@ export class ShipGame implements MiniGame {
     const enemy = team === 1;
     const model = buildShip(kind, {
       hull: enemy ? (kind === 'sub' ? 0x35404a : kind === 'battleship' ? 0x626a74 : 0x7a828c) : 0xbcc4cc,
-      deck: enemy ? 0x4e545c : 0x80888f,
+      deck: enemy ? 0x93775a : 0xd9ad72,
       accent: enemy ? (kind === 'battleship' ? 0xe0b020 : 0xc03a3a) : this.opts.color,
-      boss, player: !enemy,
+      boss, player: !enemy, low: this.low,
     });
     this.scene.add(model.root);
     const sk = enemy ? skill : 1;
@@ -1481,10 +1517,12 @@ export class ShipGame implements MiniGame {
     const fl = s.hitFlash;
     for (const mt of m.mats) mt.emissive.setRGB(fl * 0.9, fl * 0.25, fl * 0.1);
     if (m.flag) m.flag.rotation.z = Math.sin(this.t * 9 + s.id) * 0.25;
+    // clockwork: the screw turns with the engine, the key unwinds (and spins back fast while winding)
+    if (m.prop) m.prop.rotation.z += s.thr * 0.5;
+    if (m.key) m.key.rotation.y += s === this.player && this.winding ? -0.22 : s.alive && this.wind > 0 ? s.thr * 0.06 : 0;
   }
 
   private sync(dt: number) {
-    void dt;
     const t = this.t;
     for (const s of this.ships) this.poseShip(s, dt);
     for (const tp of this.torps) tp.mesh.position.y = this.water.h(tp.x, tp.z, t) + 0.02;
@@ -1493,7 +1531,7 @@ export class ShipGame implements MiniGame {
     for (let i = 0; i < pos.count; i++) pos.setY(i, this.water.h(pos.getX(i), pos.getZ(i), t));
     pos.needsUpdate = true;
     this.room.waterGeo.computeVertexNormals();
-    this.room.caustic.offset.set((t * 0.02) % 1, (t * 0.013) % 1);
+    this.room.water.update(t, dt, this.water.shake(t), this.ships, this.level.drain, this.water.drainStrength(t));
     if (this.room.streamTex) this.room.streamTex.offset.y = -(t * 2.6) % 1;
     // whirlpool + plug
     const dr = this.level.drain;
@@ -1824,6 +1862,8 @@ export class ShipGame implements MiniGame {
     this.src.dispose();
     this.audio.dispose();
     this.fx.dispose();
+    this.room.water.dispose();
+    this.disposeLook();
     this.hud.remove();
     this.styleEl.remove();
     this.scene.traverse((o) => {
