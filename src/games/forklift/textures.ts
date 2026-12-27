@@ -112,6 +112,12 @@ export const tex = {
   sign: (text: string, bg: string, fg = '#fff') => canvasTex(512, 128, (g) => {
     g.fillStyle = bg;
     g.fillRect(0, 0, 512, 128);
+    speckle(g, 512, 128, 900, 0.08);
+    g.strokeStyle = 'rgba(255,255,255,0.85)';
+    g.lineWidth = 5;
+    g.strokeRect(9, 9, 494, 110);
+    g.fillStyle = 'rgba(20,20,20,0.55)';
+    for (const [x, y] of [[22, 22], [490, 22], [22, 106], [490, 106]]) g.fillRect(x - 4, y - 4, 8, 8);
     g.fillStyle = fg;
     g.font = 'bold 64px sans-serif';
     g.textAlign = 'center';

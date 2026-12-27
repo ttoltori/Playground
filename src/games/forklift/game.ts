@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyLook, skyDome, tuneSun } from '../../platform/gfx';
 import { GameAudio } from './audio';
 import { collide, fwdOf, obbVsCircle, obbVsObb, pointInObb, quarterDiff, type Collider } from './collide';
 import { FK, Forklift } from './forklift';
@@ -119,16 +120,19 @@ export class Game {
   private touch: TouchControls | null = null;
   private resizeObs: ResizeObserver;
   private lastAnnounceLast = false;
+  private disposeLook: () => void = () => {};
+  private readonly sun = new THREE.DirectionalLight();
+  private readonly sunDir = new THREE.Vector3(-0.45, 0.78, 0.36).normalize();
 
   constructor(private container: HTMLElement, private opts: GameOptions) {
     const mobile = isTouchDevice() || window.innerWidth < 800;
     this.quality = mobile ? 'low' : 'high';
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
-    this.renderer.shadowMap.enabled = this.quality === 'high';
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.disposeLook = applyLook(this.renderer, this.scene, {
+      mobile, shadows: this.quality === 'high', mood: opts.level.night ? 'night' : 'outdoor',
+      envIntensity: opts.level.night ? 0.14 : 0.42, exposure: opts.level.night ? 1.1 : 0.92,
+    });
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.className = 'game-canvas';
 
@@ -159,34 +163,53 @@ export class Game {
 
   private setupLights() {
     const night = this.opts.level.night;
-    this.scene.background = new THREE.Color(night ? 0x05070c : 0x9ec9ff);
-    this.scene.fog = night ? new THREE.Fog(0x05070c, 12, 60) : new THREE.Fog(0x9ec9ff, 70, 160);
-    const hemi = new THREE.HemisphereLight(night ? 0x5566aa : 0xdfefff, night ? 0x141420 : 0x5b5040, night ? 0.55 : 1.1);
+    const horizon = night ? 0x0b1220 : 0xc3d8ea;
+    this.scene.background = new THREE.Color(horizon);
+    this.scene.fog = night ? new THREE.Fog(horizon, 16, 75) : new THREE.Fog(horizon, 80, 230);
+    this.scene.add(skyDome({
+      top: night ? 0x02040a : 0x3a74bd, horizon, ground: night ? 0x07080c : 0x8f8a80,
+      sunDir: this.sunDir, sunColor: night ? 0x33415e : 0xfff3d6, stars: night, radius: 300,
+    }));
+    const hemi = new THREE.HemisphereLight(night ? 0x6677bb : 0xdbeaff, night ? 0x1a1a26 : 0x6e6252, night ? 0.45 : 0.6);
     this.scene.add(hemi);
-    const sun = new THREE.DirectionalLight(night ? 0x8899ff : 0xfff1d6, night ? 0.25 : 2.0);
-    sun.position.set(-30, 50, 20);
-    sun.castShadow = this.quality === 'high';
-    sun.shadow.mapSize.set(2048, 2048);
-    const sc = sun.shadow.camera;
-    sc.left = -55; sc.right = 55; sc.top = 35; sc.bottom = -35; sc.near = 1; sc.far = 140;
-    sun.shadow.bias = -0.0005;
-    this.scene.add(sun);
+    const sun = this.sun;
+    sun.color.set(night ? 0x8899ff : 0xfff0d4);
+    sun.intensity = night ? 0.35 : 2.2;
+    if (this.quality === 'high') {
+      // one player: a tight shadow box that follows the truck; split screen: cover the whole map
+      tuneSun(sun, this.opts.mode === 'local2p' ? 55 : 26);
+      sun.shadow.camera.far = 160;
+      sun.shadow.camera.updateProjectionMatrix();
+    }
+    sun.position.copy(this.sunDir).multiplyScalar(70);
+    this.scene.add(sun, sun.target);
     if (night) {
       // a few sodium lamps over the doors
       for (const x of [-16, 16]) for (const z of [-7, 7]) {
-        const l = new THREE.PointLight(0xffa64d, 25, 18, 1.6);
+        const l = new THREE.PointLight(0xffa64d, 45, 20, 1.6);
         l.position.set(x + (x < 0 ? 1.5 : -1.5), 5, z);
         this.scene.add(l);
-        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffc070 }));
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.2, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffc070, toneMapped: false }));
         bulb.position.copy(l.position);
         this.scene.add(bulb);
       }
-      for (const [x, z] of [[32, -12], [32, 12], [-30, -12], [-30, 12]]) {
-        const l = new THREE.PointLight(0x99bbff, 30, 22, 1.4);
+      const halls = this.quality === 'high' ? [[32, -12], [32, 12], [-30, -12], [-30, 12]] : [[31, 0], [-31, 0]];
+      for (const [x, z] of halls) {
+        const l = new THREE.PointLight(0xa9c2ff, this.quality === 'high' ? 75 : 130, 30, 1.4);
         l.position.set(x, 6, z);
         this.scene.add(l);
       }
     }
+  }
+
+  /** keep the sun's shadow box centred a little ahead of the single local truck (snapped, so edges don't crawl) */
+  private followSun() {
+    if (this.quality !== 'high' || this.opts.mode === 'local2p') return;
+    const f = this.viewers[0].f;
+    const [fx, fz] = f.fwd;
+    const snap = (v: number) => Math.round(v * 4) / 4;
+    this.sun.target.position.set(snap(f.x + fx * 9), 0, snap(f.z + fz * 9));
+    this.sun.position.copy(this.sunDir).multiplyScalar(70).add(this.sun.target.position);
   }
 
   private setupPlayers() {
@@ -1109,6 +1132,7 @@ export class Game {
     const h = this.container.clientHeight;
     for (const p of this.players) p.f.syncMesh(dt, now / 1000);
     const flist = this.players.map((p) => ({ f: p.f, color: p.colorCss }));
+    this.followSun();
     this.renderer.setScissorTest(true);
     for (const p of this.viewers) {
       const cam = p.cam!;
@@ -1197,6 +1221,7 @@ export class Game {
     }
     this.touch?.dispose();
     this.audio.dispose();
+    this.disposeLook();
     this.renderer.dispose();
     this.renderer.domElement.remove();
     this.overlay.remove();
