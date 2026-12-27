@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { applyLook, mat, skyDome, tuneSun } from '../../platform/gfx';
+import { resetMats } from './build';
 import type { MiniGame, MiniGameOptions } from '../../platform/minigame';
 import { fmtTime } from '../forklift/hud';
 import { Particles } from '../forklift/particles';
@@ -6,7 +8,7 @@ import { CraneAudio } from './audio';
 import { Hud, HUD_CSS, type HudData } from './hud';
 import { CraneControls, TOUCH_CSS, emptyInput, isTouch, type CraneInput } from './input';
 import { JIB_Y, KINDS, LEVELS, R_MAX, R_MIN, capAt, type KindId, type LevelDef } from './levels';
-import { CraneWorld, PAD_COLORS, bx, buildLoadMesh, buildWorker, cssHex, loadHalf, makeLabelSprite, type Solid } from './world';
+import { CraneWorld, PAD_COLORS, buildHookBlock, buildLoadMesh, buildWorker, cssHex, loadHalf, makeLabelSprite, type Solid } from './world';
 
 const STEP = 1 / 60;
 const G = 9.81;
@@ -145,9 +147,12 @@ export class CraneGame implements MiniGame {
   private lastGuide = '';
 
   // --- visuals
-  private cable: THREE.Mesh;
+  private cables: THREE.Mesh[] = [];
   private hookMesh: THREE.Group;
-  private slings: THREE.LineSegments;
+  private slings = new THREE.Group();
+  private disposeLook: () => void;
+  private va = new THREE.Vector3();
+  private vb = new THREE.Vector3();
   private laser: THREE.Mesh;
   private ringMarker: THREE.Mesh;
   private ringMat: THREE.MeshBasicMaterial;
@@ -169,10 +174,6 @@ export class CraneGame implements MiniGame {
 
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
-    this.renderer.shadowMap.enabled = this.quality === 'high';
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.domElement.className = 'game-canvas';
     container.appendChild(this.renderer.domElement);
     this.overlay = document.createElement('div');
@@ -186,16 +187,24 @@ export class CraneGame implements MiniGame {
 
     // scene + lights
     const dusk = lv.dusk;
-    this.scene.background = new THREE.Color(dusk ? 0xe0825a : 0x9ec9ff);
-    this.scene.fog = new THREE.Fog(dusk ? 0xe0825a : 0x9ec9ff, 90, dusk ? 230 : 280);
-    this.scene.add(new THREE.HemisphereLight(dusk ? 0xffb48a : 0xdfefff, dusk ? 0x4a3f55 : 0x6b5e48, dusk ? 1.0 : 1.15));
-    this.sun = new THREE.DirectionalLight(dusk ? 0xff9a55 : 0xfff1d6, dusk ? 1.7 : 2.1);
-    this.sun.position.set(dusk ? 70 : -35, dusk ? 28 : 65, dusk ? -45 : 28);
-    this.sun.castShadow = this.quality === 'high';
-    this.sun.shadow.mapSize.set(2048, 2048);
-    const sc = this.sun.shadow.camera;
-    sc.left = -60; sc.right = 60; sc.top = 60; sc.bottom = -60; sc.near = 1; sc.far = 220;
-    this.sun.shadow.bias = -0.0006;
+    this.disposeLook = applyLook(this.renderer, this.scene, {
+      mobile: this.quality === 'low', shadows: this.quality === 'high', exposure: dusk ? 1.08 : 0.95, envIntensity: dusk ? 0.35 : 0.55,
+    });
+    const sunPos = new THREE.Vector3(dusk ? 70 : -35, dusk ? 30 : 65, dusk ? -45 : 28);
+    const haze = dusk ? 0xd9a48a : 0xc3d6e6;
+    this.scene.fog = new THREE.Fog(haze, 100, dusk ? 300 : 360);
+    this.scene.add(skyDome({
+      top: dusk ? 0x35457d : 0x3873c4, horizon: haze, ground: dusk ? 0x6a5550 : 0x97928a,
+      sunDir: sunPos, sunColor: dusk ? 0xffa050 : 0xfff3d6,
+    }));
+    this.scene.add(new THREE.HemisphereLight(dusk ? 0x9aa6dc : 0xd6e8ff, dusk ? 0x6b4a3c : 0x8a7a62, dusk ? 1.05 : 0.7));
+    this.sun = new THREE.DirectionalLight(dusk ? 0xffa766 : 0xfff0d8, dusk ? 2.5 : 2.6);
+    this.sun.position.copy(sunPos);
+    if (this.quality === 'high') {
+      tuneSun(this.sun, 60);
+      this.sun.shadow.camera.far = 220;
+      this.sun.shadow.camera.updateProjectionMatrix();
+    }
     this.scene.add(this.sun);
 
     this.world = new CraneWorld(lv, accent, this.quality, mulberry(777));
@@ -228,20 +237,18 @@ export class CraneGame implements MiniGame {
     }
 
     // cable, hook, slings, markers
-    const cableMat = new THREE.MeshBasicMaterial({ color: 0x15171a });
-    this.cable = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 1, 5), cableMat);
-    this.scene.add(this.cable);
-    this.hookMesh = new THREE.Group();
-    this.hookMesh.add(bx(0.7, 0.45, 0.5, new THREE.MeshStandardMaterial({ map: undefined, color: 0xe8b020, roughness: 0.5 }), 0, 0.05, 0, false));
-    this.hookMesh.add(bx(0.72, 0.1, 0.52, new THREE.MeshStandardMaterial({ color: 0x222222 }), 0, 0.15, 0, false));
-    const hk = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.05, 6, 12, Math.PI * 1.4), new THREE.MeshStandardMaterial({ color: 0x888e96, metalness: 0.6, roughness: 0.4 }));
-    hk.position.y = -0.38;
-    hk.rotation.z = Math.PI * 0.8;
-    this.hookMesh.add(hk);
+    const wire = mat.steel(0x50555c, { roughness: 1.1 });
+    const cableGeo = new THREE.CylinderGeometry(0.024, 0.024, 1, 6, 1, true);
+    for (let i = 0; i < 2; i++) {
+      const c = new THREE.Mesh(cableGeo, wire);
+      this.cables.push(c);
+      this.scene.add(c);
+    }
+    this.hookMesh = buildHookBlock(this.quality === 'low');
     this.scene.add(this.hookMesh);
-    this.slings = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xffd34a }));
-    this.slings.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(8 * 3), 3));
-    this.slings.frustumCulled = false;
+    const slingGeo = new THREE.CylinderGeometry(0.026, 0.026, 1, 6, 1, true);
+    const slingMat = mat.fabric(0xf2b21c, { repeat: 1 });
+    for (let i = 0; i < 4; i++) this.slings.add(new THREE.Mesh(slingGeo, slingMat));
     this.scene.add(this.slings);
     this.laserMat = new THREE.MeshBasicMaterial({ color: 0xff3030, transparent: true, opacity: 0.55, depthWrite: false });
     this.laser = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1, 5), this.laserMat);
@@ -331,14 +338,20 @@ export class CraneGame implements MiniGame {
     this.audio.dispose();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
+      (o as THREE.InstancedMesh).isInstancedMesh && (o as THREE.InstancedMesh).dispose();
       m.geometry?.dispose?.();
       const mat = m.material as THREE.Material | THREE.Material[] | undefined;
       for (const x of Array.isArray(mat) ? mat : mat ? [mat] : []) {
-        const anyM = x as THREE.Material & { map?: THREE.Texture | null };
+        const anyM = x as THREE.MeshStandardMaterial;
         anyM.map?.dispose();
+        anyM.normalMap?.dispose();
+        anyM.roughnessMap?.dispose();
+        anyM.emissiveMap?.dispose();
         x.dispose();
       }
     });
+    this.disposeLook();
+    resetMats();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
@@ -983,17 +996,24 @@ export class CraneGame implements MiniGame {
     rig.trolley.position.x = c.r;
     rig.group.updateMatrixWorld(true);
 
-    // cable
+    // cable (two falls, from the trolley sheaves to the hook block sheaves)
     const A = this.pivot;
     const P = this.bob;
-    const up = new THREE.Vector3(0, 1, 0);
-    const dir = new THREE.Vector3(P.x - A.x, P.y + 0.3 - A.y, P.z - A.z);
-    const len = Math.max(0.01, dir.length());
-    this.cable.position.set((A.x + P.x) / 2, (A.y + P.y + 0.3) / 2, (A.z + P.z) / 2);
-    this.cable.scale.set(1, len, 1);
-    this.cable.quaternion.setFromUnitVectors(up, dir.normalize());
+    const ox = Math.cos(c.theta) * 0.22, oz = Math.sin(c.theta) * 0.22;
+    for (let i = 0; i < 2; i++) {
+      const s = i ? 1 : -1;
+      this.va.set(A.x + ox * s, A.y + 0.08, A.z + oz * s);
+      this.vb.set(P.x + ox * s * 0.75, P.y + 0.12, P.z + oz * s * 0.75);
+      this.span(this.cables[i], this.va, this.vb);
+    }
     this.hookMesh.position.copy(P);
     this.hookMesh.rotation.y = -c.theta;
+
+    // obstruction lights blink; the cab is not drawn around the first-person eye
+    const blink = (performance.now() / 1000) % 1.6 < 0.8 ? 2.6 : 0.25;
+    rig.beacon.emissiveIntensity = blink;
+    if (this.world.crane2Rig) this.world.crane2Rig.beacon.emissiveIntensity = blink;
+    rig.cab.visible = this.camMode !== 0;
 
     // loads
     for (const l of this.loads) {
@@ -1009,17 +1029,15 @@ export class CraneGame implements MiniGame {
     const att = this.attached;
     this.slings.visible = !!att;
     if (att) {
-      const pos = this.slings.geometry.getAttribute('position') as THREE.BufferAttribute;
       const k = att.kind;
       const cs = Math.cos(-att.yaw), sn = Math.sin(-att.yaw);
       const topY = att.pos.y + att.half.y;
-      let n = 0;
-      for (const [sx, sz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-        const lx = (sx * k.w) / 2 * 0.8, lz = (sz * k.d) / 2 * 0.8;
-        pos.setXYZ(n++, P.x, P.y - 0.35, P.z);
-        pos.setXYZ(n++, att.pos.x + lx * cs + lz * sn, topY, att.pos.z - lx * sn + lz * cs);
+      for (let n = 0; n < 4; n++) {
+        const lx = ((n === 1 || n === 2 ? 1 : -1) * k.w) / 2 * 0.8, lz = ((n > 1 ? 1 : -1) * k.d) / 2 * 0.8;
+        this.va.set(P.x, P.y - 0.66, P.z);
+        this.vb.set(att.pos.x + lx * cs + lz * sn, topY, att.pos.z - lx * sn + lz * cs);
+        this.span(this.slings.children[n] as THREE.Mesh, this.va, this.vb);
       }
-      pos.needsUpdate = true;
     }
 
     // laser + ring on the surface below
@@ -1060,8 +1078,21 @@ export class CraneGame implements MiniGame {
       const down = w.downT > 0;
       w.mesh.rotation.x = down ? -Math.PI / 2 : 0;
       w.mesh.position.y = down ? 0.25 : Math.abs(Math.sin(this.t * 7 + w.x)) * 0.05;
+      const legs = w.mesh.userData.legs as THREE.Group[];
+      const swing = down ? 0 : Math.sin(this.t * 7 + w.x) * 0.45;
+      legs[0].rotation.x = swing;
+      legs[1].rotation.x = -swing;
     }
     void dt;
+  }
+
+  /** stretch a unit-length cylinder from a to b (b is used as scratch) */
+  private span(m: THREE.Mesh, a: THREE.Vector3, b: THREE.Vector3) {
+    m.position.copy(a).add(b).multiplyScalar(0.5);
+    b.sub(a);
+    const len = Math.max(0.01, b.length());
+    m.scale.set(1, len, 1);
+    m.quaternion.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, b.divideScalar(len));
   }
 
   private render(dt: number, now: number) {
