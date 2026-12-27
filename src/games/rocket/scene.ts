@@ -1,251 +1,46 @@
+/** RocketWorld: lights, sky, launcher, pump, windsock, spectators and in-world overlays. */
 import * as THREE from 'three';
+import { contactShadow, mat, rbox, skyDome, tuneSun } from '../../platform/gfx';
+import { Baker } from './bake';
 import { type LevelCfg, isWaterFn } from './levels';
-import { type Hazard, type Target, targetPos } from './physics';
+import { person, ponyCar } from './people';
+import { type Hazard, type Target } from './physics';
+import { RocketModel, VS } from './rocketModel';
+import { buildRiver, buildSchool, type SceneryUpdate } from './scenery';
+import { buildTarget, type TargetKit, type TargetObj } from './targets';
+import { bakedMats, bullseyeTexture, canvasTex, labelSprite, type BakedMats } from './textures';
 
-/** visual scale of the rocket (the real one is a 30 cm bottle; a bigger model reads better on a phone) */
-export const VS = 2.4;
-const UP = new THREE.Vector3(0, 1, 0);
-const lam = (color: number, o: THREE.MeshLambertMaterialParameters = {}) => new THREE.MeshLambertMaterial({ color, ...o });
-
-function canvasTex(w: number, h: number, draw: (g: CanvasRenderingContext2D) => void, repeat?: [number, number]) {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  draw(c.getContext('2d')!);
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  if (repeat) {
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.repeat.set(repeat[0], repeat[1]);
-  }
-  return t;
-}
-function labelSprite(text: string, color = '#fff', size = 3) {
-  const t = canvasTex(256, 128, (g) => {
-    g.font = 'bold 76px "Black Han Sans", sans-serif';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.lineWidth = 12;
-    g.strokeStyle = 'rgba(0,0,0,0.55)';
-    g.strokeText(text, 128, 64);
-    g.fillStyle = color;
-    g.fillText(text, 128, 64);
-  });
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, transparent: true, depthWrite: false, fog: false }));
-  s.scale.set(size, size / 2, 1);
-  return s;
-}
-const cyl = (rt: number, rb: number, h: number, mat: THREE.Material, seg = 10) => new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), mat);
-const bx = (w: number, h: number, d: number, mat: THREE.Material, x = 0, y = 0, z = 0) => {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-  m.position.set(x, y, z);
-  return m;
-};
+export { RocketModel, VS };
+export type { TargetObj };
 
 export const FLAG_COLORS = [0xff5252, 0xffc107, 0x40c4ff, 0xb388ff, 0xff80ab];
 
-// ------------------------------------------------------------------ rocket model
-export class RocketModel {
-  readonly root = new THREE.Group();
-  readonly rig = new THREE.Group();
-  private water: THREE.Mesh;
-  fill = 0.3;
-
-  constructor(color: number) {
-    const bottle = lam(0x9fd8ff, { transparent: true, opacity: 0.5 });
-    const col = lam(color);
-    const body = cyl(0.045 * VS, 0.045 * VS, 0.28 * VS, bottle, 10);
-    body.position.y = 0.19 * VS;
-    const neck = cyl(0.045 * VS, 0.014 * VS, 0.05 * VS, bottle, 10);
-    neck.position.y = 0.025 * VS;
-    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.047 * VS, 0.17 * VS, 10), col);
-    nose.position.y = (0.33 + 0.085) * VS;
-    const ring = cyl(0.048 * VS, 0.048 * VS, 0.02 * VS, col, 10);
-    ring.position.y = 0.335 * VS;
-    this.water = new THREE.Mesh(new THREE.CylinderGeometry(0.041 * VS, 0.041 * VS, 1, 10), lam(0x1e88e5));
-    this.rig.add(body, neck, nose, ring, this.water);
-    for (let i = 0; i < 4; i++) {
-      const fin = bx(0.008 * VS, 0.13 * VS, 0.085 * VS, col, 0, 0.1 * VS, 0.07 * VS);
-      const a = new THREE.Group();
-      a.rotation.y = (i * Math.PI) / 2;
-      a.add(fin);
-      this.rig.add(a);
-    }
-    this.rig.position.y = -0.25 * VS;
-    this.root.add(this.rig);
-    this.setFill(0.3);
-  }
-  /** fraction of the bottle volume that is water (0..1) */
-  setFill(f: number) {
-    this.fill = f;
-    const h = Math.max(0.001, f * 0.28 * VS);
-    this.water.scale.y = h;
-    this.water.position.y = (0.05 + 0.0) * VS + h / 2;
-    this.water.visible = f > 0.004;
-  }
-  orient(dx: number, dy: number, dz: number) {
-    this.root.quaternion.setFromUnitVectors(UP, new THREE.Vector3(dx, dy, dz).normalize());
-  }
-}
-
-// ------------------------------------------------------------------ people / cars
-function person(shirt: number, tall: number, tie = false): THREE.Group {
-  const g = new THREE.Group();
-  const skin = lam(0xf1c7a0);
-  const legs = bx(0.34 * tall, 0.8 * tall, 0.22 * tall, lam(0x35435a), 0, 0.4 * tall, 0);
-  const torso = bx(0.42 * tall, 0.6 * tall, 0.24 * tall, lam(shirt), 0, 1.1 * tall, 0);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.17 * tall, 8, 6), skin);
-  head.position.y = 1.6 * tall;
-  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.18 * tall, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2), lam(0x201a14));
-  hair.position.y = 1.64 * tall;
-  g.add(legs, torso, head, hair);
-  for (const s of [-1, 1]) g.add(bx(0.1 * tall, 0.55 * tall, 0.1 * tall, lam(shirt), s * 0.28 * tall, 1.1 * tall, 0));
-  if (tie) g.add(bx(0.07, 0.35 * tall, 0.03, lam(0xc62828), 0, 1.15 * tall, 0.13 * tall));
-  return g;
-}
-function ponyCar(): THREE.Group {
-  const g = new THREE.Group();
-  const paint = lam(0xe8d36a);
-  g.add(bx(1.7, 0.55, 4.0, paint, 0, 0.55, 0));
-  g.add(bx(1.5, 0.5, 2.0, lam(0xdfc95c), 0, 1.05, 0.2));
-  g.add(bx(1.42, 0.38, 1.9, lam(0x384a5a), 0, 1.07, 0.2));
-  for (const sx of [-1, 1]) for (const sz of [-1.3, 1.3]) {
-    const w = cyl(0.33, 0.33, 0.22, lam(0x151515), 10);
-    w.rotation.z = Math.PI / 2;
-    w.position.set(sx * 0.86, 0.33, sz);
-    g.add(w);
-  }
-  g.add(bx(0.3, 0.12, 0.05, lam(0xfff3b0), -0.55, 0.62, -2.01), bx(0.3, 0.12, 0.05, lam(0xfff3b0), 0.55, 0.62, -2.01));
-  return g;
-}
-
-// ------------------------------------------------------------------ target meshes
-function bullseye(radius: number, y = 0.03): THREE.Group {
-  const g = new THREE.Group();
-  const rings: [number, number][] = [[1, 0xf5f5f5], [0.667, 0x1e88e5], [0.417, 0xe53935], [0.25, 0xf5f5f5], [0.133, 0xe53935], [0.067, 0xffd600]];
-  rings.forEach(([f, c], i) => {
-    const m = new THREE.Mesh(new THREE.CircleGeometry(radius * f, 36), new THREE.MeshBasicMaterial({ color: c }));
-    m.rotation.x = -Math.PI / 2;
-    m.position.y = y + i * 0.012;
-    g.add(m);
-  });
-  return g;
-}
-
-export interface TargetObj { group: THREE.Group; update(t: number): void }
-
-function buildTarget(t: Target): TargetObj {
-  const g = new THREE.Group();
-  let update = (_: number) => {};
-  const place = () => g.position.set(t.x, 0, t.z);
-  switch (t.kind) {
-    case 'ground':
-      g.add(bullseye(12));
-      break;
-    case 'stage': {
-      g.add(bullseye(12, 0.03));
-      g.add(bx(7, t.top, 7, lam(0xc9c2b0), 0, t.top / 2, 0));
-      g.add(bx(7.4, 0.12, 7.4, lam(0x8e8573), 0, t.top + 0.06, 0));
-      const b = bullseye(3.2, t.top + 0.14);
-      g.add(b);
-      g.add(bx(7.2, 0.5, 0.2, lam(0x2e5e8c), 0, 0.6, 3.6));
-      break;
-    }
-    case 'basin': {
-      g.add(bullseye(7, 0.03));
-      const tub = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.65, t.top, 14, 1, true), new THREE.MeshLambertMaterial({ color: 0xe53935, side: THREE.DoubleSide }));
-      tub.position.y = t.top / 2;
-      const bot = new THREE.Mesh(new THREE.CircleGeometry(0.66, 14), lam(0xe53935));
-      bot.rotation.x = -Math.PI / 2;
-      bot.position.y = 0.02;
-      const wat = new THREE.Mesh(new THREE.CircleGeometry(0.74, 14), new THREE.MeshBasicMaterial({ color: 0x4fc3f7 }));
-      wat.rotation.x = -Math.PI / 2;
-      wat.position.y = t.top - 0.07;
-      g.add(tub, bot, wat);
-      break;
-    }
-    case 'cart': {
-      const c = new THREE.Group();
-      c.add(bx(1.5, 0.12, 2.4, lam(0x7a5230), 0, t.top, 0));
-      for (const s of [-1, 1]) c.add(bx(0.08, 0.35, 2.4, lam(0x6a4526), s * 0.76, t.top + 0.2, 0));
-      c.add(bx(1.5, 0.35, 0.08, lam(0x6a4526), 0, t.top + 0.2, -1.2));
-      for (const s of [-1, 1]) {
-        const w = cyl(0.42, 0.42, 0.1, lam(0x222222), 12);
-        w.rotation.z = Math.PI / 2;
-        w.position.set(s * 0.85, 0.42, 0.2);
-        c.add(w);
-        c.add(bx(0.06, 0.06, 1.3, lam(0x555555), s * 0.5, 0.9, 1.7));
-      }
-      c.add(bx(1.2, 0.07, 0.07, lam(0x555555), 0, 0.9, 2.3));
-      const mark = new THREE.Mesh(new THREE.CircleGeometry(1.7, 20), new THREE.MeshBasicMaterial({ color: 0xffd600, transparent: true, opacity: 0.35 }));
-      mark.rotation.x = -Math.PI / 2;
-      mark.position.y = 0.04;
-      c.add(mark);
-      g.add(c);
-      update = (time) => {
-        const [x] = targetPos(t, time);
-        g.position.x = x;
-        // face travel direction a bit
-        const v = Math.cos((2 * Math.PI * time) / t.mov!.period + t.mov!.phase);
-        c.rotation.y = v > 0 ? -Math.PI / 2 : Math.PI / 2;
-      };
-      break;
-    }
-    case 'roof': {
-      g.add(bx(7, t.top - 0.15, 7, lam(0xd8d0c0), 0, (t.top - 0.15) / 2, 0));
-      g.add(bx(7.4, 0.3, 7.4, lam(0x9a9a9a), 0, t.top - 0.15, 0));
-      const win = canvasTex(64, 128, (c) => {
-        c.fillStyle = '#d8d0c0';
-        c.fillRect(0, 0, 64, 128);
-        c.fillStyle = '#5f86a8';
-        for (let y = 8; y < 120; y += 30) for (let x = 8; x < 60; x += 28) c.fillRect(x, y, 16, 18);
-      }, [2, 1]);
-      const wall = bx(7.02, t.top - 0.15, 7.02, new THREE.MeshLambertMaterial({ map: win }), 0, (t.top - 0.15) / 2, 0);
-      g.add(wall);
-      g.add(bullseye(2.4, t.top + 0.03));
-      const tank = cyl(1.0, 1.0, 1.8, lam(0x8fa8b8), 12);
-      tank.position.set(3.0, t.top + 1.0, -2.6);
-      g.add(tank);
-      g.add(bx(0.2, 1.4, 0.2, lam(0x666666), 3.0, t.top + 0.5, -2.6));
-      break;
-    }
-    case 'ring': {
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(t.hr * 0.9, 0.22, 8, 24), lam(0xff6d00));
-      ring.rotation.x = -Math.PI / 2;
-      const ring2 = new THREE.Mesh(new THREE.TorusGeometry(t.hr * 0.9, 0.23, 8, 24, Math.PI / 2), lam(0xffffff));
-      ring2.rotation.x = -Math.PI / 2;
-      const hold = new THREE.Group();
-      hold.add(ring, ring2);
-      hold.position.y = 0.1;
-      g.add(hold);
-      const rip = new THREE.Mesh(new THREE.RingGeometry(t.hr * 1.1, t.hr * 6, 28), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.18, side: THREE.DoubleSide }));
-      rip.rotation.x = -Math.PI / 2;
-      rip.position.y = 0.04;
-      g.add(rip);
-      update = (time) => {
-        hold.position.y = 0.1 + Math.sin(time * 2 + t.x) * 0.06;
-        hold.rotation.z = Math.sin(time * 1.3) * 0.08;
-      };
-      break;
-    }
-  }
-  place();
-  return { group: g, update };
-}
+const SUN = new THREE.Vector3(-0.42, 0.72, 0.55).normalize();
+const PIVOT_Y = 0.9;
+const PUMP = new THREE.Vector3(1.15, 0, 0.9);
+/** distance of the frame's clamp below the pivot, measured along the launch tube */
+const CLAMP = 0.75;
 
 // ------------------------------------------------------------------ world
 export class RocketWorld {
   readonly group = new THREE.Group();
   readonly rocket: RocketModel;
   readonly chute = new THREE.Group();
-  private canopy: THREE.Mesh;
+  private m: BakedMats;
+  private kit: TargetKit;
+  private sun: THREE.DirectionalLight;
+  private launcher = new THREE.Group();
+  private yoke = new THREE.Group();
+  private yokeLegs = new THREE.Group();
+  private yokeHead = new THREE.Group();
   private tube = new THREE.Group();
-  private tubeMesh: THREE.Mesh;
-  private post: THREE.Mesh;
-  private hose: THREE.Line;
+  private protractorNeedle = new THREE.Group();
+  private hose: THREE.Mesh;
   private pumpHandle = new THREE.Group();
+  private needle = new THREE.Group();
+  private gaugeShown = 0;
   private cordLine: THREE.Line;
-  private cordHandle: THREE.Mesh;
+  private cordHandle = new THREE.Group();
   private sock = new THREE.Group();
   private sockCone = new THREE.Group();
   private targets: (TargetObj | null)[] = [];
@@ -260,266 +55,399 @@ export class RocketWorld {
   private trailN = 0;
   private aimLine: THREE.Line;
   private crowd: THREE.Group[] = [];
-  private clouds: THREE.Mesh[] = [];
+  private sceneryUpdate: SceneryUpdate;
+  private marks: { wet: THREE.Mesh; ring: THREE.Mesh; t: number }[] = [];
+  private markN = 0;
+  private lastTime = 0;
+  private flagPole = new THREE.CylinderGeometry(0.035, 0.045, 3, 8);
+  private flagKnob = new THREE.SphereGeometry(0.09, 10, 8);
+  private flagCloth = new THREE.PlaneGeometry(1.1, 0.7, 10, 3);
+  private flagMats: THREE.Material[];
+  private flagPoleMat = new THREE.MeshStandardMaterial({ color: 0xe8ebee, roughness: 0.25, metalness: 0.6 });
   private cur = -1;
   readonly water: (x: number, z: number) => boolean;
   private dir = new THREE.Vector3(0, 1, 0);
+  private aimKey = '';
 
-  constructor(private cfg: LevelCfg, mobile: boolean, color: number) {
+  constructor(private cfg: LevelCfg, private mobile: boolean, color: number) {
     const g = this.group;
     this.water = isWaterFn(cfg);
-    // lights
-    g.add(new THREE.HemisphereLight(0xdff1ff, 0x6a8a55, 0.95));
-    const sun = new THREE.DirectionalLight(0xfff2d6, 1.05);
-    sun.position.set(-40, 80, 30);
-    g.add(sun);
+    const m = (this.m = bakedMats());
+    this.kit = { m, mobile, bull: bullseyeTexture(mobile ? 512 : 1024) };
 
-    if (cfg.scenery === 'school') this.buildSchool(mobile);
-    else this.buildRiver(mobile);
+    // lights and sky
+    g.add(new THREE.HemisphereLight(0xcfe4ff, 0x8a7a5c, 0.65));
+    const sun = (this.sun = new THREE.DirectionalLight(0xfff0d4, 2.3));
+    sun.position.copy(SUN).multiplyScalar(60);
+    if (!mobile) tuneSun(sun, 22);
+    g.add(sun, sun.target);
+    const river = cfg.scenery === 'river';
+    g.add(skyDome({ top: river ? 0x5d8fc4 : 0x2f74cc, horizon: cfg.fog, ground: 0x8d8a72, sunDir: SUN }));
 
-    // clouds
-    const cm = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, fog: false });
-    for (let i = 0; i < 9; i++) {
-      const c = new THREE.Mesh(new THREE.BoxGeometry(30 + i * 3, 4, 14), cm);
-      c.position.set(-220 + i * 55, 90 + (i % 3) * 18, -160 - (i % 4) * 40);
-      g.add(c);
-      this.clouds.push(c);
-    }
-
-    // distance posts (left of the field) for artillery ranging
-    for (let d = 10; d <= 80; d += 10) {
-      const p = cyl(0.08, 0.08, 1.6, lam(0xffffff), 6);
-      p.position.set(-17, 0.8, -d);
-      const s = labelSprite(d + 'm', '#fff', 3.2);
-      s.position.set(-17, 2.4, -d);
-      g.add(p, s);
-      const r = new THREE.Mesh(new THREE.PlaneGeometry(34, 0.25), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35 }));
-      r.rotation.x = -Math.PI / 2;
-      r.position.set(0, 0.02, -d);
-      if (!(cfg.riverZ && d > cfg.riverZ)) g.add(r);
-    }
+    const kit = { g, m, mobile };
+    this.sceneryUpdate = river ? buildRiver(kit, cfg) : buildSchool(kit, cfg);
 
     // launcher ---------------------------------------------------------------
-    const metal = lam(0x8a8f96);
-    const base = cyl(0.55, 0.65, 0.1, lam(0x6b6f76), 12);
-    base.position.y = 0.05;
-    g.add(base);
-    this.post = cyl(0.04, 0.04, 1, metal, 6);
-    g.add(this.post);
-    this.tubeMesh = cyl(0.07, 0.07, 0.9, lam(0xd0d4da), 8);
-    this.tube.add(this.tubeMesh);
-    g.add(this.tube);
-    this.rocket = new RocketModel(color);
+    this.rocket = new RocketModel(color, mobile);
+    this.buildLauncher();
     g.add(this.rocket.root);
-    // hose + pump
-    const pump = new THREE.Group();
-    pump.position.set(1.15, 0, 0.9);
-    pump.add(bx(0.5, 0.05, 0.3, lam(0x37474f), 0, 0.025, 0));
-    const barrel = cyl(0.06, 0.06, 0.7, lam(0xd32f2f), 10);
-    barrel.position.y = 0.4;
-    pump.add(barrel);
-    const rod = cyl(0.015, 0.015, 0.6, lam(0xcfd8dc), 6);
-    rod.position.y = 0.3;
-    this.pumpHandle.add(rod, bx(0.34, 0.05, 0.06, lam(0x263238), 0, 0.62, 0));
-    this.pumpHandle.position.y = 0.75;
-    pump.add(this.pumpHandle);
-    g.add(pump);
-    const hg = new THREE.BufferGeometry().setFromPoints(Array.from({ length: 14 }, () => new THREE.Vector3()));
-    this.hose = new THREE.Line(hg, new THREE.LineBasicMaterial({ color: 0x212121 }));
+    this.buildPump();
+    this.hose = new THREE.Mesh(new THREE.BufferGeometry(), mat.rubber());
     this.hose.frustumCulled = false;
+    this.hose.castShadow = true;
     g.add(this.hose);
     // release cord
-    this.cordLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), new THREE.LineBasicMaterial({ color: 0xffeb3b }));
+    this.cordLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), new THREE.LineBasicMaterial({ color: 0xffd21e }));
     this.cordLine.frustumCulled = false;
-    this.cordHandle = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 6), lam(0xffeb3b));
+    const grip = new THREE.Mesh(new THREE.CapsuleGeometry(0.035, 0.18, 4, 10), mat.plastic(0xffd21e));
+    grip.rotation.z = Math.PI / 2;
+    grip.castShadow = true;
+    this.cordHandle.add(grip);
     g.add(this.cordLine, this.cordHandle);
     this.pull(0);
 
-    // chute
-    this.canopy = new THREE.Mesh(
-      new THREE.SphereGeometry(1.0, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2),
-      new THREE.MeshLambertMaterial({ color: 0xff7043, side: THREE.DoubleSide }),
-    );
-    this.chute.add(this.canopy);
-    const lines = new THREE.LineSegments(
-      new THREE.BufferGeometry().setFromPoints([0, 1, 2, 3].flatMap((i) => [new THREE.Vector3(Math.cos((i * Math.PI) / 2), 0, Math.sin((i * Math.PI) / 2)), new THREE.Vector3(0, -1.6, 0)])),
-      new THREE.LineBasicMaterial({ color: 0xffffff }),
-    );
-    this.chute.add(lines);
-    this.chute.visible = false;
-    g.add(this.chute);
-
-    // windsock
-    const sp = cyl(0.05, 0.05, 4.2, lam(0xdddddd), 6);
-    sp.position.set(-5, 2.1, 1.5);
-    g.add(sp);
-    this.sock.position.set(-5, 4.2, 1.5);
-    const stripe = [0xff5722, 0xffffff, 0xff5722, 0xffffff];
-    stripe.forEach((c, i) => {
-      const seg = cyl(0.42 - i * 0.07, 0.5 - i * 0.07, 0.55, lam(c, { side: THREE.DoubleSide }), 8);
-      seg.position.y = 0.28 + i * 0.55;
-      this.sockCone.add(seg);
-    });
-    this.sockCone.rotation.z = -Math.PI / 2;
-    this.sock.add(this.sockCone);
-    g.add(this.sock);
+    this.buildChute();
+    this.buildWindsock();
 
     // pad crowd: classmates cheering on both sides
     const shirts = [0xe57373, 0x64b5f6, 0x81c784, 0xffd54f, 0xba68c8, 0x4db6ac];
     for (let i = 0; i < 6; i++) {
-      const p = person(shirts[i]!, 0.78);
+      const p = person(m, mobile, shirts[i]!, 0.78);
       p.position.set((i < 3 ? -1 : 1) * (6 + (i % 3) * 1.4), 0, 2 + (i % 2) * 1.5);
       p.rotation.y = Math.PI + (i < 3 ? 0.3 : -0.3);
       g.add(p);
       this.crowd.push(p);
     }
-    const teacher = person(0x6d4c41, 1.0, true);
+    const teacher = person(m, mobile, 0x8a6a52, 1.0, true);
     teacher.position.set(-9.5, 0, 3.5);
     teacher.rotation.y = Math.PI + 0.4;
     g.add(teacher, labelSpriteAt('선생님', -9.5, 2.5, 3.5));
     this.crowd.push(teacher);
 
     // aim line, arc, trail, markers
-    this.aimLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.05, 0), new THREE.Vector3(0, 0.05, -90)]), new THREE.LineDashedMaterial({ color: 0xffffff, transparent: true, opacity: 0.45, dashSize: 1, gapSize: 1.2 }));
+    this.aimLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.05, 0), new THREE.Vector3(0, 0.05, -90)]), new THREE.LineDashedMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, dashSize: 1, gapSize: 1.2 }));
     this.aimLine.computeLineDistances();
     this.aimLine.frustumCulled = false;
     g.add(this.aimLine);
     const arcGeo = new THREE.BufferGeometry();
     arcGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(200 * 3), 3));
-    this.arc = new THREE.Line(arcGeo, new THREE.LineDashedMaterial({ color: 0xfff176, transparent: true, opacity: 0.8, dashSize: 0.7, gapSize: 0.5 }));
+    this.arc = new THREE.Line(arcGeo, new THREE.LineDashedMaterial({ color: 0xfff176, transparent: true, opacity: 0.85, dashSize: 0.7, gapSize: 0.5, toneMapped: false }));
     this.arc.frustumCulled = false;
     this.arc.visible = false;
     g.add(this.arc);
-    this.arcMark = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.8, 20), new THREE.MeshBasicMaterial({ color: 0xfff176, side: THREE.DoubleSide, transparent: true, opacity: 0.8 }));
+    this.arcMark = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.8, 28), new THREE.MeshBasicMaterial({ color: 0xfff176, side: THREE.DoubleSide, transparent: true, opacity: 0.85, toneMapped: false }));
     this.arcMark.rotation.x = -Math.PI / 2;
     this.arcMark.visible = false;
     g.add(this.arcMark);
     const trGeo = new THREE.BufferGeometry();
     trGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(900 * 3), 3));
-    this.trail = new THREE.Line(trGeo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7 }));
+    this.trail = new THREE.Line(trGeo, new THREE.LineBasicMaterial({ color: 0xd8f1ff, transparent: true, opacity: 0.45 }));
     this.trail.frustumCulled = false;
     g.add(this.trail);
     g.add(this.flags);
+    this.flagCloth.translate(0.55, 0, 0);
+    this.flagMats = FLAG_COLORS.map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.75, side: THREE.DoubleSide, emissive: c, emissiveIntensity: 0.12 }));
+    this.buildImpactMarks();
 
     // beacon on the current target
-    this.beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 40, 8, 1, true), new THREE.MeshBasicMaterial({ color: 0xffeb3b, transparent: true, opacity: 0.28, depthWrite: false, fog: false }));
-    this.arrow = new THREE.Mesh(new THREE.ConeGeometry(0.9, 1.8, 8), new THREE.MeshBasicMaterial({ color: 0xffeb3b }));
+    this.beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 40, 10, 1, true), new THREE.MeshBasicMaterial({ color: 0xffeb3b, transparent: true, opacity: 0.22, depthWrite: false, fog: false, toneMapped: false }));
+    this.arrow = new THREE.Mesh(new THREE.ConeGeometry(0.8, 1.6, 20), new THREE.MeshBasicMaterial({ color: 0xffd814, toneMapped: false }));
     this.arrow.rotation.x = Math.PI;
     g.add(this.beacon, this.arrow);
     this.setAim(0, Math.PI / 4);
   }
 
-  // -------------------------------------------------------------- scenery
-  private buildSchool(mobile: boolean) {
-    const g = this.group;
-    const grass = new THREE.Mesh(new THREE.PlaneGeometry(900, 900), lam(0x74b255));
-    grass.rotation.x = -Math.PI / 2;
-    g.add(grass);
-    const sand = new THREE.Mesh(new THREE.PlaneGeometry(30, 20), lam(0xd9c28b));
-    sand.rotation.x = -Math.PI / 2;
-    sand.position.set(0, 0.01, 2);
-    g.add(sand);
-    // building
-    const tex = canvasTex(256, 64, (c) => {
-      c.fillStyle = '#ece3c8';
-      c.fillRect(0, 0, 256, 64);
-      c.fillStyle = '#7aa7c7';
-      for (let x = 6; x < 250; x += 22) for (const y of [8, 36]) c.fillRect(x, y, 14, 18);
-    }, [3, 1]);
-    const b = bx(150, 16, 20, new THREE.MeshLambertMaterial({ map: tex }), 0, 8, -170);
-    g.add(b);
-    g.add(bx(14, 26, 14, lam(0xe0d4b4), 40, 13, -160));
-    const pole = cyl(0.12, 0.12, 12, lam(0xcccccc), 6);
-    pole.position.set(-50, 6, -120);
-    const flag = bx(4, 2.4, 0.1, lam(0xffffff), -48, 10.5, -120);
-    g.add(pole, flag);
-    // soccer goals
-    for (const gx of [-30, 30]) {
-      g.add(bx(0.2, 2.4, 0.2, lam(0xffffff), gx - 3.6, 1.2, -112), bx(0.2, 2.4, 0.2, lam(0xffffff), gx + 3.6, 1.2, -112), bx(7.4, 0.2, 0.2, lam(0xffffff), gx, 2.4, -112));
+  // -------------------------------------------------------------- props
+  /** PVC pipe launcher: ground frame, adjustable clamp, release collar and a protractor */
+  private buildLauncher() {
+    const { m, mobile } = this;
+    const seg = mobile ? 10 : 18;
+    const PVC = 0xdfe3e6;
+    const FIT = 0xaab2ba;
+    const L = this.launcher;
+    this.group.add(L);
+    const b = new Baker();
+    const knuckle = new THREE.SphereGeometry(0.052, seg, 8);
+    for (const x of [-0.34, 0.34]) {
+      b.rod(m.gloss, [x, 0.045, -0.45], [x, 0.045, 1.05], 0.038, PVC, seg);
+      for (const z of [-0.45, 0.35, 1.05]) b.add(m.gloss, knuckle, { at: [x, 0.045, z], color: FIT });
     }
-    // trees
-    const n = mobile ? 26 : 44;
-    const trunk = lam(0x6d4c41);
-    const leaf = [lam(0x3f8f3f), lam(0x4f9f45), lam(0x35813b)];
-    for (let i = 0; i < n; i++) {
-      const side = i % 2 ? 1 : -1;
-      const x = side * (38 + ((i * 37) % 55));
-      const z = 30 - ((i * 53) % 190);
-      const t = new THREE.Group();
-      const h = 4 + ((i * 7) % 5);
-      const tr = cyl(0.3, 0.4, h, trunk, 6);
-      tr.position.y = h / 2;
-      const top = new THREE.Mesh(new THREE.ConeGeometry(2.6 + (i % 3) * 0.4, 6, 7), leaf[i % 3]);
-      top.position.y = h + 2.4;
-      t.add(tr, top);
-      t.position.set(x, 0, z);
-      g.add(t);
+    for (const z of [-0.45, 0.35, 1.05]) b.rod(m.gloss, [-0.34, 0.045, z], [0.34, 0.045, z], 0.038, PVC, seg);
+    for (const x of [-0.34, 0.34]) for (const z of [-0.45, 1.05]) b.rod(m.metal, [x, 0.1, z], [x * 1.15, -0.02, z], 0.012, 0x8a9098, 6);
+    // protractor post
+    b.rod(m.gloss, [-0.4, 0, 0], [-0.4, PIVOT_Y, 0], 0.022, PVC, seg);
+    b.add(m.chrome, new THREE.CylinderGeometry(0.03, 0.03, 0.06, 12), { at: [-0.39, PIVOT_Y, 0], rot: [0, 0, Math.PI / 2], color: 0xd5d9de });
+    b.build(L);
+    knuckle.dispose();
+
+    const face = canvasTex(256, 256, (c) => {
+      c.translate(16, 240);
+      c.fillStyle = '#f6f1de';
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.arc(0, 0, 224, -Math.PI / 2, 0);
+      c.fill();
+      c.strokeStyle = c.fillStyle = '#1c2630';
+      c.lineWidth = 3;
+      c.font = 'bold 22px sans-serif';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      for (let d = 0; d <= 90; d += 5) {
+        const a = (-d * Math.PI) / 180;
+        const r0 = d % 15 ? 205 : 188;
+        c.beginPath();
+        c.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+        c.lineTo(Math.cos(a) * 222, Math.sin(a) * 222);
+        c.stroke();
+        if (d % 15 === 0 && d > 0 && d < 90) c.fillText(String(d), Math.cos(a) * 160, Math.sin(a) * 160);
+      }
+      c.strokeStyle = '#c62828';
+      c.lineWidth = 5;
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.lineTo(Math.cos(-Math.PI / 4) * 130, Math.sin(-Math.PI / 4) * 130);
+      c.stroke();
+    });
+    const R = 0.36;
+    const pro = new THREE.Group();
+    pro.position.set(-0.42, PIVOT_Y, 0);
+    pro.rotation.y = 0.55;
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(R * (256 / 224), R * (256 / 224)), new THREE.MeshStandardMaterial({ map: face, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.45 }));
+    const half = R * (256 / 224) / 2;
+    const off = R * (16 / 224);
+    plate.rotation.y = Math.PI / 2;
+    plate.position.set(0, half - off, -half + off);
+    plate.castShadow = true;
+    pro.add(plate);
+    const needle = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.014, R * 0.92), mat.paint(0x111418));
+    needle.position.set(0.008, 0, -R * 0.46);
+    this.protractorNeedle.add(needle);
+    pro.add(this.protractorNeedle);
+    L.add(pro);
+
+    // tube (local +y = launch direction, origin 0.5 m below the pivot)
+    const t = new Baker();
+    const along = (r: number, y0: number, y1: number, mm: THREE.Material, color: number) => t.rod(mm, [0, y0, 0], [0, y1, 0], r, color, seg);
+    along(0.026, -0.12, 0.45, m.gloss, PVC);
+    along(0.046, -0.45, -0.17, m.gloss, PVC);
+    along(0.056, -0.46, -0.41, m.gloss, FIT);
+    along(0.052, -0.17, -0.11, m.chrome, 0xc9a552);
+    along(0.06, -0.135, -0.12, m.chrome, 0xb89344);
+    along(0.053, -0.3, -0.26, m.chrome, 0xd5d9de);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      t.rod(m.gloss, [Math.cos(a) * 0.05, -0.17, Math.sin(a) * 0.05], [Math.cos(a) * 0.044, -0.07, Math.sin(a) * 0.044], 0.006, 0xf2f2ee, 5);
     }
-    // fence
-    for (const sx of [-1, 1]) g.add(bx(0.2, 1.6, 200, lam(0x9aa5ab), sx * 36, 0.8, -60));
+    t.add(m.chrome, new THREE.TorusGeometry(0.035, 0.007, 6, 14), { at: [-0.075, -0.14, 0], rot: [Math.PI / 2, 0, 0], color: 0xd5d9de });
+    t.add(m.gloss, new THREE.SphereGeometry(0.055, seg, 10), { at: [0, -0.45, 0], color: FIT });
+    t.build(this.tube);
+    L.add(this.tube);
+
+    // yoke: two adjustable legs and the clamp head
+    const legs = new Baker();
+    for (const x of [-0.2, 0.2]) legs.rod(m.gloss, [x, 0, 0], [x, 1, 0], 0.03, PVC, seg);
+    legs.build(this.yokeLegs);
+    const head = new Baker();
+    head.rod(m.gloss, [-0.22, 0, 0], [0.22, 0, 0], 0.032, FIT, seg);
+    for (const x of [-0.2, 0.2]) head.add(m.chrome, new THREE.CylinderGeometry(0.038, 0.038, 0.03, 10), { at: [x * 1.14, 0, 0], rot: [0, 0, Math.PI / 2], color: 0xd5d9de });
+    head.add(m.gloss, new THREE.TorusGeometry(0.052, 0.018, 8, seg), { rot: [Math.PI / 2, 0, 0], color: 0x2a2e33 });
+    head.build(this.yokeHead);
+    this.yoke.add(this.yokeLegs, this.yokeHead);
+    L.add(this.yoke);
+
+    const sh = contactShadow(1.3, 2.1, 0.4);
+    sh.position.set(0, 0.03, 0.3);
+    L.add(sh);
   }
 
-  private buildRiver(mobile: boolean) {
-    const g = this.group;
-    const zr = this.cfg.riverZ ?? 57;
-    const bank = new THREE.Mesh(new THREE.PlaneGeometry(900, zr + 120), lam(0x7ab85a));
-    bank.rotation.x = -Math.PI / 2;
-    bank.position.set(0, 0, (120 - zr) / 2);
-    g.add(bank);
-    const path = new THREE.Mesh(new THREE.PlaneGeometry(900, 5), lam(0xb8b4a8));
-    path.rotation.x = -Math.PI / 2;
-    path.position.set(0, 0.02, 14);
-    g.add(path);
-    const river = new THREE.Mesh(new THREE.PlaneGeometry(900, 360), new THREE.MeshLambertMaterial({ color: 0x4a82a8 }));
-    river.rotation.x = -Math.PI / 2;
-    river.position.set(0, -0.12, -zr - 180);
-    g.add(river);
-    g.add(bx(900, 0.8, 1.4, lam(0xa8a8a0), 0, 0.2, -zr + 0.7));
-    const far = new THREE.Mesh(new THREE.PlaneGeometry(900, 120), lam(0x6a9a55));
-    far.rotation.x = -Math.PI / 2;
-    far.position.set(0, 0, -zr - 360 - 60);
-    g.add(far);
-    // apartment skyline
-    const wt = canvasTex(64, 128, (c) => {
-      c.fillStyle = '#d9dde0';
-      c.fillRect(0, 0, 64, 128);
-      c.fillStyle = '#8aa4b8';
-      for (let y = 6; y < 124; y += 12) for (let x = 6; x < 60; x += 14) c.fillRect(x, y, 8, 7);
-    }, [1, 2]);
-    const n = mobile ? 9 : 14;
-    for (let i = 0; i < n; i++) {
-      const h = 40 + ((i * 29) % 50);
-      g.add(bx(22, h, 14, new THREE.MeshLambertMaterial({ map: wt }), -160 + i * (320 / n) + ((i * 13) % 9), h / 2, -zr - 380 - ((i * 17) % 30)));
+  /** bicycle pump with a working pressure gauge */
+  private buildPump() {
+    const { m, mobile, cfg } = this;
+    const seg = mobile ? 12 : 20;
+    const pump = new THREE.Group();
+    pump.position.copy(PUMP);
+    const b = new Baker();
+    const plate = rbox(1, 1, 1, 0.2);
+    b.add(m.metal, plate, { at: [0, 0.02, 0], scale: [0.56, 0.035, 0.12], color: 0x30363c });
+    for (const s of [-1, 1]) {
+      b.add(m.matte, plate, { at: [s * 0.2, 0.045, 0.02], scale: [0.16, 0.02, 0.17], color: 0x1b1d20 });
+      b.rod(m.metal, [s * 0.14, 0.04, 0], [0, 0.22, 0], 0.014, 0x30363c, 6);
     }
-    // bridge
-    g.add(bx(700, 2, 16, lam(0xb0b6bc), 0, 16, -zr - 160));
-    for (let x = -300; x <= 300; x += 75) g.add(bx(5, 16, 6, lam(0x9aa0a6), x, 8, -zr - 160));
-    // boat + trees
-    const boat = new THREE.Group();
-    boat.add(bx(2.2, 0.7, 6, lam(0xeeeeee), 0, 0.2, 0), bx(1.4, 1, 2, lam(0x90a4ae), 0, 1, -0.5));
-    boat.position.set(24, 0, -zr - 40);
-    g.add(boat);
-    for (let i = 0; i < (mobile ? 12 : 22); i++) {
-      const side = i % 2 ? 1 : -1;
-      const t = new THREE.Group();
-      const tr = cyl(0.25, 0.35, 3, lam(0x6d4c41), 6);
-      tr.position.y = 1.5;
-      const top = new THREE.Mesh(new THREE.SphereGeometry(2.2, 7, 5), lam(0x4d9a4a));
-      top.position.y = 4.2;
-      t.add(tr, top);
-      t.position.set(side * (30 + ((i * 41) % 60)), 0, 30 - ((i * 23) % 70));
-      g.add(t);
+    b.add(m.gloss, new THREE.CylinderGeometry(0.062, 0.062, 0.68, seg), { at: [0, 0.38, 0], color: 0xc6282c });
+    b.add(m.matte, new THREE.CylinderGeometry(0.072, 0.072, 0.07, seg), { at: [0, 0.07, 0], color: 0x202327 });
+    b.add(m.matte, new THREE.CylinderGeometry(0.074, 0.068, 0.07, seg), { at: [0, 0.74, 0], color: 0x202327 });
+    for (const y of [0.16, 0.66]) b.add(m.chrome, new THREE.CylinderGeometry(0.066, 0.066, 0.015, seg), { at: [0, y, 0], color: 0xd5d9de });
+    b.add(m.chrome, new THREE.CylinderGeometry(0.022, 0.022, 0.09, 8), { at: [-0.085, 0.09, 0], rot: [0, 0, Math.PI / 2], color: 0xc9a552 });
+    b.rod(m.metal, [0, 0.45, 0.05], [0, 0.56, 0.11], 0.015, 0x30363c, 8);
+    b.build(pump);
+
+    const h = new Baker();
+    h.rod(m.chrome, [0, 0, 0], [0, 0.6, 0], 0.017, 0xe0e4e8, 10);
+    h.rod(m.metal, [-0.17, 0.62, 0], [0.17, 0.62, 0], 0.024, 0x30363c, 10);
+    for (const s of [-1, 1]) h.add(m.matte, new THREE.CapsuleGeometry(0.035, 0.09, 4, 10), { at: [s * 0.14, 0.62, 0], rot: [0, 0, Math.PI / 2], color: 0x16181a });
+    h.build(this.pumpHandle);
+    this.pumpHandle.position.y = 0.75;
+    pump.add(this.pumpHandle);
+    plate.dispose();
+
+    const max = cfg.gaugeMax;
+    const dial = canvasTex(256, 256, (c) => {
+      c.translate(128, 128);
+      c.fillStyle = '#f7f6f0';
+      c.beginPath();
+      c.arc(0, 0, 128, 0, 6.3);
+      c.fill();
+      const ang = (v: number) => Math.PI * 0.75 + (v / max) * Math.PI * 1.5;
+      c.strokeStyle = '#d32f2f';
+      c.lineWidth = 16;
+      c.beginPath();
+      c.arc(0, 0, 108, ang(cfg.red), ang(max));
+      c.stroke();
+      c.strokeStyle = c.fillStyle = '#161b20';
+      c.font = 'bold 24px sans-serif';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      for (let v = 0; v <= max; v += 5) {
+        const a = ang(v);
+        c.lineWidth = v % 20 ? 3 : 6;
+        const r0 = v % 20 ? 102 : 92;
+        c.beginPath();
+        c.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+        c.lineTo(Math.cos(a) * 114, Math.sin(a) * 114);
+        c.stroke();
+        if (v % 20 === 0) c.fillText(String(v), Math.cos(a) * 70, Math.sin(a) * 70);
+      }
+      c.fillText('psi', 0, 46);
+    });
+    const gauge = new THREE.Group();
+    gauge.position.set(0, 0.57, 0.13);
+    gauge.rotation.x = -0.35;
+    const can = new THREE.Mesh(new THREE.CylinderGeometry(0.125, 0.125, 0.05, 28), mat.plastic(0x23272b));
+    can.rotation.x = Math.PI / 2;
+    can.castShadow = true;
+    const face = new THREE.Mesh(new THREE.CircleGeometry(0.11, 32), new THREE.MeshStandardMaterial({ map: dial, roughness: 0.35, emissive: 0xffffff, emissiveMap: dial, emissiveIntensity: 0.18 }));
+    face.position.z = 0.027;
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.117, 0.011, 8, 32), mat.chrome());
+    rim.position.z = 0.028;
+    const nm = new THREE.Mesh(new THREE.BoxGeometry(0.009, 0.11, 0.004), mat.paint(0xc21d1d));
+    nm.position.y = 0.035;
+    this.needle.add(nm);
+    this.needle.position.z = 0.032;
+    const pin = new THREE.Mesh(new THREE.SphereGeometry(0.014, 10, 8), mat.chrome());
+    pin.position.z = 0.032;
+    gauge.add(can, face, rim, this.needle, pin);
+    pump.add(gauge);
+    const sh = contactShadow(0.8, 0.45, 0.4);
+    sh.position.y = 0.032;
+    pump.add(sh);
+    this.group.add(pump);
+    this.setGauge(0);
+  }
+
+  private buildChute() {
+    const { mobile } = this;
+    const gores = canvasTex(256, 64, (c) => {
+      for (let i = 0; i < 8; i++) {
+        c.fillStyle = i % 2 ? '#f4f1ea' : '#f2622d';
+        c.fillRect(i * 32, 0, 32, 64);
+        c.fillStyle = 'rgba(60,30,20,0.35)';
+        c.fillRect(i * 32, 0, 2, 64);
+      }
+      c.fillStyle = 'rgba(60,30,20,0.3)';
+      c.fillRect(0, 56, 256, 3);
+    });
+    const geo = new THREE.SphereGeometry(1.0, mobile ? 24 : 48, 10, 0, Math.PI * 2, 0, Math.PI / 2);
+    const p = geo.attributes.position!;
+    for (let i = 0; i < p.count; i++) {
+      // scalloped hem and bulging gores
+      const a = Math.atan2(p.getZ(i), p.getX(i));
+      const low = 1 - p.getY(i);
+      const k = 1 + Math.abs(Math.sin(a * 4)) * 0.09 * low;
+      p.setXYZ(i, p.getX(i) * k, p.getY(i) + Math.abs(Math.sin(a * 4)) * 0.08 * low * low, p.getZ(i) * k);
     }
+    geo.computeVertexNormals();
+    const canopy = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: gores, roughness: 0.6, side: THREE.DoubleSide, emissive: 0x3a1a10 }));
+    canopy.castShadow = true;
+    this.chute.add(canopy);
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(Array.from({ length: 8 }, (_, i) => [new THREE.Vector3(Math.cos((i * Math.PI) / 4), 0, Math.sin((i * Math.PI) / 4)), new THREE.Vector3(0, -1.6, 0)]).flat()),
+      new THREE.LineBasicMaterial({ color: 0xf0f0f0 }),
+    );
+    this.chute.add(lines);
+    this.chute.visible = false;
+    this.group.add(this.chute);
+  }
+
+  private buildWindsock() {
+    const { m, mobile, group: g } = this;
+    const b = new Baker();
+    b.rod(m.metal, [-5, 0, 1.5], [-5, 4.25, 1.5], 0.05, 0xd8dce0, 10);
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2;
+      b.rod(m.metal, [-5 + Math.cos(a) * 1.1, 0, 1.5 + Math.sin(a) * 1.1], [-5, 2.8, 1.5], 0.008, 0x6a7078, 4);
+    }
+    b.add(m.concrete, new THREE.CylinderGeometry(0.25, 0.3, 0.12, 16), { at: [-5, 0.06, 1.5], color: 0x9a968c, wuv: true });
+    b.build(g);
+    this.sock.position.set(-5, 4.2, 1.5);
+    const stripe = [0xff5722, 0xffffff, 0xff5722, 0xffffff];
+    stripe.forEach((c, i) => {
+      const fabric = mat.fabric(c, { side: THREE.DoubleSide, repeat: 4 });
+      fabric.emissive.set(c).multiplyScalar(0.18);
+      const seg = new THREE.Mesh(new THREE.CylinderGeometry(0.42 - i * 0.07, 0.5 - i * 0.07, 0.55, mobile ? 10 : 18, 1, true), fabric);
+      seg.position.y = 0.28 + i * 0.55;
+      seg.castShadow = true;
+      this.sockCone.add(seg);
+    });
+    const mouth = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.025, 6, 24), mat.chrome());
+    mouth.rotation.x = Math.PI / 2;
+    this.sockCone.add(mouth);
+    this.sockCone.rotation.z = -Math.PI / 2;
+    this.sock.add(this.sockCone);
+    g.add(this.sock);
+  }
+
+  private buildImpactMarks() {
+    const blot = canvasTex(128, 128, (c) => {
+      for (let i = 0; i < 70; i++) {
+        const a = i * 2.39996;
+        const d = Math.sqrt(i / 70) * 52;
+        const r = 4 + ((i * 7) % 11);
+        c.fillStyle = 'rgba(255,255,255,0.45)';
+        c.beginPath();
+        c.arc(64 + Math.cos(a) * d, 64 + Math.sin(a) * d, r, 0, 6.3);
+        c.fill();
+      }
+    });
+    for (let i = 0; i < 6; i++) {
+      const wet = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial({ map: blot, color: 0x3c2f22, transparent: true, opacity: 0.55, depthWrite: false, roughness: 0.25, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.85, 1, 36), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false }));
+      wet.rotation.x = ring.rotation.x = -Math.PI / 2;
+      wet.visible = ring.visible = false;
+      wet.renderOrder = 2;
+      this.group.add(wet, ring);
+      this.marks.push({ wet, ring, t: 9 });
+    }
+  }
+
+  /** impact: a spreading ripple and, on land, a damp patch that stays */
+  splash(x: number, y: number, z: number, size: number, wet = true) {
+    const m = this.marks[this.markN++ % this.marks.length]!;
+    m.t = 0;
+    m.wet.position.set(x, y + 0.07, z);
+    m.wet.scale.set(size, size, 1);
+    m.wet.visible = wet;
+    m.ring.position.set(x, y + 0.09, z);
+    m.ring.visible = true;
   }
 
   // -------------------------------------------------------------- targets
   ensureTarget(i: number, t: Target, hazards: Hazard[]) {
     if (this.targets[i]) return;
-    const o = buildTarget(t);
+    const o = buildTarget(t, this.kit, i);
     this.targets[i] = o;
     this.group.add(o.group);
     this.hazards[i] = hazards.map((h) => {
-      const m = h.kind === 'pony' ? ponyCar() : h.kind === 'teacher' ? person(0x5d4037, 1.05, true) : person(0xef5350, 0.8);
+      const m = h.kind === 'pony' ? ponyCar(this.m, this.mobile) : h.kind === 'teacher' ? person(this.m, this.mobile, 0x7a5a48, 1.05, true) : person(this.m, this.mobile, 0xef5350, 0.8);
       m.position.set(h.x, 0, h.z);
       m.rotation.y = h.kind === 'pony' ? Math.PI / 2 + 0.2 : Math.PI;
       m.visible = false;
@@ -548,10 +476,21 @@ export class RocketWorld {
       this.arrow.position.x = p.x;
       this.arrow.position.y = (this.arrow.position.y * 0 + 5.2) + Math.sin(time * 4) * 0.5;
     }
-    this.clouds.forEach((c, i) => {
-      c.position.x += 0.01 * (1 + (i % 3));
-      if (c.position.x > 280) c.position.x = -280;
-    });
+    const dt = Math.min(0.1, Math.max(0, time - this.lastTime));
+    this.lastTime = time;
+    this.sceneryUpdate(time);
+    const cp = this.flagCloth.attributes.position!;
+    for (let i = 0; i < cp.count; i++) cp.setZ(i, Math.sin(cp.getX(i) * 5 - time * 7) * 0.09 * (cp.getX(i) / 1.1));
+    cp.needsUpdate = true;
+    this.flagCloth.computeVertexNormals();
+    for (const k of this.marks) {
+      if (!k.ring.visible) continue;
+      k.t += dt;
+      const s = k.wet.scale.x * (0.3 + k.t * 1.8);
+      k.ring.scale.set(s, s, 1);
+      (k.ring.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.7 - k.t * 0.8);
+      if (k.t > 0.9) k.ring.visible = false;
+    }
   }
   currentGroup() {
     return this.targets[this.cur]?.group ?? null;
@@ -563,32 +502,53 @@ export class RocketWorld {
 
   // -------------------------------------------------------------- launcher
   setAim(yaw: number, pitch: number) {
-    const c = Math.cos(pitch);
-    const d = this.dir.set(Math.sin(yaw) * c, Math.sin(pitch), -Math.cos(yaw) * c);
-    const piv = new THREE.Vector3(0, 0.9, 0);
-    this.tube.position.copy(piv).addScaledVector(d, -0.45 - 0.05);
-    this.tube.quaternion.setFromUnitVectors(UP, d);
-    this.post.scale.y = Math.max(0.05, this.tube.position.y);
-    this.post.position.set(this.tube.position.x, this.post.scale.y / 2, this.tube.position.z);
-    const base = new THREE.Vector3().copy(piv).addScaledVector(d, -0.95);
-    // cord from the trigger at the tube base to a handle at the camera side
-    this.cordBase = base;
-    this.updateCord();
-    // hose from the pump to the tube base
-    const a = new THREE.Vector3(1.15, 0.75, 0.9);
-    const m = new THREE.Vector3((a.x + base.x) / 2, 0.15, (a.z + base.z) / 2 + 0.4);
-    const pts = new THREE.QuadraticBezierCurve3(a, m, base).getPoints(13);
-    (this.hose.geometry as THREE.BufferGeometry).setFromPoints(pts);
-    this.aimLine.rotation.y = -yaw;
+    const key = yaw + ',' + pitch;
+    if (key !== this.aimKey) {
+      this.aimKey = key;
+      this.applyAim(yaw, pitch);
+    }
     if (this.rocketOnPad) this.restRocketOnPad();
+  }
+  private applyAim(yaw: number, pitch: number) {
+    const c = Math.cos(pitch);
+    const sn = Math.sin(pitch);
+    const d = this.dir.set(Math.sin(yaw) * c, sn, -Math.cos(yaw) * c);
+    this.launcher.rotation.y = -yaw;
+    this.tube.position.set(0, PIVOT_Y - sn * 0.5, c * 0.5);
+    this.tube.rotation.x = pitch - Math.PI / 2;
+    const clampY = PIVOT_Y - sn * CLAMP;
+    this.yoke.position.z = c * CLAMP;
+    this.yokeLegs.scale.y = Math.max(0.05, clampY);
+    this.yokeHead.position.y = clampY;
+    this.yokeHead.rotation.x = pitch - Math.PI / 2;
+    this.protractorNeedle.rotation.x = pitch;
+    // cord from the release collar to a handle at the camera side
+    this.cordBase.set(0, PIVOT_Y, 0).addScaledVector(d, -0.64);
+    this.updateCord();
+    // hose from the pump to the foot of the tube
+    const a = new THREE.Vector3(PUMP.x - 0.13, 0.09, PUMP.z);
+    const end = new THREE.Vector3(0, PIVOT_Y, 0).addScaledVector(d, -0.96);
+    end.y = Math.max(0.05, end.y);
+    const curve = new THREE.CatmullRomCurve3([
+      a,
+      new THREE.Vector3(a.x - 0.25, 0.03, a.z + 0.12),
+      new THREE.Vector3((a.x + end.x) / 2, 0.03, Math.max(a.z, end.z) + 0.3),
+      new THREE.Vector3(end.x + 0.16, 0.04, end.z + 0.14),
+      end,
+    ]);
+    this.hose.geometry.dispose();
+    this.hose.geometry = new THREE.TubeGeometry(curve, this.mobile ? 24 : 48, 0.019, this.mobile ? 5 : 8);
+    this.aimLine.rotation.y = -yaw;
   }
   private cordBase = new THREE.Vector3();
   private cordPull = 0;
   rocketOnPad = true;
   private updateCord() {
-    const h = new THREE.Vector3(-0.9 + this.cordPull * 0.0, 0.1, 3.2 + this.cordPull * 1.0);
-    this.cordHandle.position.copy(h);
-    (this.cordLine.geometry as THREE.BufferGeometry).setFromPoints([this.cordBase, h]);
+    const h = this.cordHandle.position.set(-0.9, 0.06, 3.2 + this.cordPull);
+    const a = this.cordLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+    a.setXYZ(0, this.cordBase.x, this.cordBase.y, this.cordBase.z);
+    a.setXYZ(1, h.x, h.y, h.z);
+    a.needsUpdate = true;
   }
   pull(v: number) {
     this.cordPull = v;
@@ -596,9 +556,23 @@ export class RocketWorld {
   }
   restRocketOnPad() {
     this.rocketOnPad = true;
-    this.rocket.root.position.set(0, 0.9, 0);
+    this.rocket.root.position.set(0, PIVOT_Y, 0);
     this.rocket.orient(this.dir.x, this.dir.y, this.dir.z);
     this.rocket.root.visible = true;
+  }
+  /** move the pump gauge needle toward `psi` */
+  setGauge(psi: number) {
+    this.gaugeShown += (psi - this.gaugeShown) * 0.25;
+    const f = Math.max(0, Math.min(1, this.gaugeShown / this.cfg.gaugeMax));
+    this.needle.rotation.z = Math.PI * 0.75 - f * Math.PI * 1.5;
+  }
+  /** keep the (small, sharp) shadow map centred on what the camera looks at */
+  focus(x: number, z: number) {
+    if (this.mobile) return;
+    const sx = Math.round(x * 2) / 2;
+    const sz = Math.round(z * 2) / 2;
+    this.sun.target.position.set(sx, 0, sz);
+    this.sun.position.copy(SUN).multiplyScalar(60).add(this.sun.target.position);
   }
   get aimDir() {
     return this.dir;
@@ -658,16 +632,24 @@ export class RocketWorld {
     this.trail.geometry.setDrawRange(0, this.trailN);
   }
   addFlag(n: number, x: number, z: number, y = 0, burst = false) {
-    const c = FLAG_COLORS[(n - 1) % FLAG_COLORS.length]!;
     const f = new THREE.Group();
-    const pole = cyl(0.04, 0.04, 3, lam(0xeeeeee), 5);
+    const pole = new THREE.Mesh(this.flagPole, this.flagPoleMat);
     pole.position.y = 1.5;
-    const cloth = bx(1.1, 0.7, 0.04, new THREE.MeshLambertMaterial({ color: c, side: THREE.DoubleSide }), 0.55, 2.6, 0);
-    f.add(pole, cloth);
+    const knob = new THREE.Mesh(this.flagKnob, this.flagPoleMat);
+    knob.position.y = 3.05;
+    const cloth = new THREE.Mesh(this.flagCloth, this.flagMats[(n - 1) % FLAG_COLORS.length]!);
+    cloth.position.set(0, 2.6, 0);
+    pole.castShadow = cloth.castShadow = true;
+    f.add(pole, knob, cloth);
     const s = labelSprite(burst ? '펑' : String(n), '#fff', 1.7);
     s.position.set(0.55, 3.5, 0);
     f.add(s);
     f.position.set(x, y, z);
+    // the burst marker would stand right in front of the pad camera: draw it small and off to the side
+    if (burst) {
+      f.scale.setScalar(0.45);
+      f.position.set(x - 1.3, y, z - 1.8);
+    }
     this.flags.add(f);
     return f;
   }
@@ -687,10 +669,20 @@ export class RocketWorld {
       m.geometry?.dispose();
       const mat = m.material as THREE.Material | THREE.Material[] | undefined;
       for (const mm of Array.isArray(mat) ? mat : mat ? [mat] : []) {
-        (mm as THREE.MeshBasicMaterial).map?.dispose();
+        const t = mm as THREE.MeshStandardMaterial;
+        for (const tex of [t.map, t.normalMap, t.roughnessMap, t.metalnessMap, t.emissiveMap]) tex?.dispose();
         mm.dispose();
       }
+      if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose();
     });
+    this.sun.shadow.dispose();
+    this.flagPole.dispose();
+    this.flagKnob.dispose();
+    this.flagCloth.dispose();
+    this.flagPoleMat.dispose();
+    this.flagMats.forEach((m) => m.dispose());
+    this.kit.bull.dispose();
+    Object.values(this.m).forEach((m) => m.dispose());
   }
 }
 

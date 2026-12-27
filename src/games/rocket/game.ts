@@ -2,11 +2,12 @@ import * as THREE from 'three';
 import type { MiniGame, MiniGameOptions } from '../../platform/minigame';
 import { escapeHtml } from '../forklift/hud';
 import { isTouchDevice } from '../forklift/input';
-import { Particles } from '../forklift/particles';
+import { applyLook } from '../../platform/gfx';
 import { RAudio } from './audio';
 import { LEVELS, MEDALS, SHOTS, type LevelCfg, mulberry, rollBurst } from './levels';
 import { BOTTLE, CALM, DEG, Flight, type ShotScore, type WindCfg, clamp, scoreShot, simulate, targetPos, windAt } from './physics';
 import { RocketWorld, VS } from './scene';
+import { Spray } from './spray';
 
 const STEP = 1 / 60;
 const WATER = 0xa6dcff;
@@ -144,7 +145,8 @@ export class RocketGame implements MiniGame {
   readonly audio = new RAudio();
   readonly cfg: LevelCfg;
   readonly world: RocketWorld;
-  readonly parts: Particles;
+  readonly parts: Spray;
+  private disposeLook: () => void;
   private styleEl: HTMLStyleElement;
   private hud: HTMLDivElement;
   private el: Record<string, HTMLElement> = {};
@@ -209,18 +211,18 @@ export class RocketGame implements MiniGame {
     const mobile = (this.mobile = isTouchDevice() || window.innerWidth < 800);
     this.renderer = new THREE.WebGLRenderer({ antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
-    this.renderer.shadowMap.enabled = false; // no real shadows (phones); the rocket is bright and small anyway
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.className = 'game-canvas';
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
 
+    // real shadows on desktop only; phones get the painted contact shadows
+    this.disposeLook = applyLook(this.renderer, this.scene, { mobile, shadows: !mobile, exposure: 0.9, envIntensity: 0.45 });
     this.scene.background = new THREE.Color(this.cfg.sky);
     this.scene.fog = new THREE.Fog(this.cfg.fog, this.cfg.fogNear, this.cfg.fogFar);
     this.camera = new THREE.PerspectiveCamera(62, 16 / 9, 0.3, 900);
     this.world = new RocketWorld(this.cfg, mobile, opts.color);
     this.scene.add(this.world.group);
-    this.parts = new Particles(this.scene, mobile ? 160 : 320);
+    this.parts = new Spray(this.scene, mobile ? 360 : 900);
     this.cfg.shots.forEach((s, i) => this.world.ensureTarget(i, s.target, s.hazards));
 
     // HUD ---------------------------------------------------------------
@@ -610,6 +612,7 @@ export class RocketGame implements MiniGame {
     };
     this.results.push(rec);
     this.world.addFlag(this.shot + 1, 0, 3, 0, true);
+    this.world.splash(0, 0, 0.3, 3.4);
     this.world.clearTrail();
   }
 
@@ -631,7 +634,9 @@ export class RocketGame implements MiniGame {
     this.landFrom.set(px, e.y, pz);
     this.landTo.set(e.kind === 'target' || e.kind === 'water' ? px : e.rx, e.y, e.kind === 'target' || e.kind === 'water' ? pz : e.rz);
     this.landT = 0;
-    if (e.kind === 'water' || (e.kind === 'target' && sd.target.kind === 'basin')) {
+    const wetHit = e.kind === 'water' || (e.kind === 'target' && sd.target.kind === 'basin');
+    this.world.splash(px, e.y, pz, wetHit ? 2.6 : 1.8, !wetHit);
+    if (wetHit) {
       this.audio.splash();
       for (let i = 0; i < 40; i++) {
         const a = Math.random() * Math.PI * 2;
@@ -783,6 +788,7 @@ export class RocketGame implements MiniGame {
     this.shake = Math.max(0, this.shake - dt * 2.2);
     const wnd = this.windNow;
     this.world.setWind(wnd[0], wnd[1]);
+    this.world.setGauge(this.phase === 'setup' || this.phase === 'burst' ? this.psi : 0);
     this.world.updateTargets(this.clock);
 
     if (this.hazardHop) {
@@ -889,7 +895,7 @@ export class RocketGame implements MiniGame {
     this.world.pull(Math.max(0, 1 - f.t * 2));
     // spray out of the nozzle
     if (f.thrust > 1) {
-      const n = this.mobile ? 4 : 7;
+      const n = this.mobile ? 8 : 16;
       for (let i = 0; i < n; i++) {
         const s = 4 + Math.random() * 7;
         this.parts.spawn(
@@ -900,11 +906,13 @@ export class RocketGame implements MiniGame {
           -f.dy * s + (Math.random() - 0.5) * 3,
           -f.dz * s + (Math.random() - 0.5) * 3,
           WATER,
-          0.5 + Math.random() * 0.5,
-          0.14 + Math.random() * 0.1,
+          0.4 + Math.random() * 0.5,
+          0.08 + Math.random() * 0.14,
           14,
         );
       }
+      // lingering mist where the jet has been
+      this.parts.spawn(f.x - f.dx * 0.7, f.y - f.dy * 0.7, f.z - f.dz * 0.7, (Math.random() - 0.5) * 0.8, -0.2, (Math.random() - 0.5) * 0.8, 0xdcefff, 0.9, 0.22, 0, 1.6);
     } else if (f.t < 1.4 && Math.random() < 0.5) {
       this.parts.spawn(f.x, f.y, f.z, (Math.random() - 0.5) * 1.5, -0.5, (Math.random() - 0.5) * 1.5, 0xe8f6ff, 0.6, 0.07, 6);
     }
@@ -1049,6 +1057,7 @@ export class RocketGame implements MiniGame {
       cam.position.y += (Math.random() - 0.5) * this.shake * 0.4;
     }
     cam.lookAt(this.camLook);
+    this.world.focus(this.camLook.x * 0.6 + cam.position.x * 0.4, this.camLook.z * 0.6 + cam.position.z * 0.4);
     void aim;
   }
 
@@ -1096,6 +1105,8 @@ export class RocketGame implements MiniGame {
     this.hud.remove();
     this.styleEl.remove();
     this.world.dispose();
+    this.parts.dispose();
+    this.disposeLook();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.geometry) m.geometry.dispose();
